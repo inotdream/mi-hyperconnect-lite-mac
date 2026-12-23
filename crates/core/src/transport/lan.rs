@@ -210,6 +210,7 @@ pub struct LanLink {
     closed: AtomicBool,
     close_tx: tokio::sync::watch::Sender<bool>,
     socket: Arc<UdpSocket>,
+    socket_connected: bool,
     peer: SocketAddr,
     last_received: Mutex<Instant>,
     pending: Mutex<PendingQueue>,
@@ -235,6 +236,7 @@ impl LanLink {
     pub fn with_medium(io: PhysicalIo, kind: LinkKind, medium: u64) -> Result<Self> {
         disable_udp_connreset(&io.socket);
         let started = Instant::now();
+        let socket_connected = io.socket.peer_addr().is_ok();
         let local_port = io.socket.local_addr().ok().map(|a| a.port());
         let (close_tx, close_rx) = tokio::sync::watch::channel(false);
         Ok(Self {
@@ -244,6 +246,7 @@ impl LanLink {
             closed: AtomicBool::new(false),
             close_tx,
             socket: io.socket,
+            socket_connected,
             peer: io.peer,
             last_received: Mutex::new(started),
             pending: Mutex::new(PendingQueue::default()),
@@ -372,7 +375,12 @@ impl Link for LanLink {
                 out
             };
             for packet in output {
-                match self.socket.send_to(&packet, self.peer).await {
+                let send_res = if self.socket_connected {
+                    self.socket.send(&packet).await
+                } else {
+                    self.socket.send_to(&packet, self.peer).await
+                };
+                match send_res {
                     Ok(_) => {
                         self.transient_send_errors.store(0, Ordering::Relaxed);
                     }

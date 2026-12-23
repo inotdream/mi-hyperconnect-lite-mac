@@ -191,7 +191,7 @@ impl AppTray {
         let builder = TrayIconBuilder::new()
             .with_tooltip(tooltip_for_mode(open_mode))
             .with_icon(tray_icon)
-            .with_menu_on_left_click(false)
+            .with_menu_on_left_click(cfg!(target_os = "macos"))
             .with_menu_on_right_click(attach_menu);
         // Windows RightClick mode attaches no menu so a right-click opens
         // Settings directly; every other case (Windows DoubleClick, and
@@ -401,6 +401,260 @@ mod win_loop {
     }
 }
 
+#[cfg(target_os = "macos")]
+static MAC_TOAST_QUEUE: std::sync::LazyLock<Mutex<Vec<(String, String)>>> =
+    std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// Enqueues a native macOS floating frosted-glass toast (rendered on the daemon main thread).
+#[cfg(target_os = "macos")]
+pub fn enqueue_macos_toast(title: String, body: String) {
+    if let Ok(mut q) = MAC_TOAST_QUEUE.lock() {
+        // Keep only the latest toast if several fire back-to-back.
+        q.clear();
+        q.push((title, body));
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct MacToastHud {
+    window: objc2::rc::Retained<objc2_app_kit::NSWindow>,
+    title_field: objc2::rc::Retained<objc2_app_kit::NSTextField>,
+    body_field: objc2::rc::Retained<objc2_app_kit::NSTextField>,
+    hide_at: Option<std::time::Instant>,
+}
+
+#[cfg(target_os = "macos")]
+impl MacToastHud {
+    fn new(mtm: objc2_foundation::MainThreadMarker) -> Option<Self> {
+        use objc2::MainThreadOnly;
+        use objc2_app_kit::{
+            NSBackingStoreType, NSColor, NSFloatingWindowLevel, NSFont, NSScreen, NSTextField,
+            NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState,
+            NSVisualEffectView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
+        };
+        use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+        use objc2_foundation::NSString;
+
+        let w = 320.0_f64;
+        let h = 68.0_f64;
+        let (x, y) = NSScreen::mainScreen(mtm)
+            .map(|s| {
+                let f = s.visibleFrame();
+                (f.origin.x + f.size.width - w - 16.0, f.origin.y + f.size.height - h - 14.0)
+            })
+            .unwrap_or((1000.0, 760.0));
+
+        let rect = CGRect::new(CGPoint::new(x, y), CGSize::new(w, h));
+        // SAFETY: `initWithContentRect_styleMask_backing_defer` is called on the main thread
+        // with valid finite `CGRect` and standard `NSWindowStyleMask::Borderless`.
+        let window = unsafe {
+            NSWindow::initWithContentRect_styleMask_backing_defer(
+                NSWindow::alloc(mtm),
+                rect,
+                NSWindowStyleMask::Borderless,
+                NSBackingStoreType::Buffered,
+                false,
+            )
+        };
+        // Keep window alive across hides without double-release.
+        unsafe { window.setReleasedWhenClosed(false) };
+        window.setOpaque(false);
+        window.setBackgroundColor(Some(&NSColor::clearColor()));
+        window.setHasShadow(true);
+        window.setIgnoresMouseEvents(true);
+        window.setLevel(NSFloatingWindowLevel);
+        window.setCollectionBehavior(
+            NSWindowCollectionBehavior::CanJoinAllSpaces
+                | NSWindowCollectionBehavior::FullScreenAuxiliary,
+        );
+
+        let local_rect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(w, h));
+        let effect = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), local_rect);
+        effect.setMaterial(NSVisualEffectMaterial::Popover);
+        effect.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+        effect.setState(NSVisualEffectState::Active);
+        effect.setWantsLayer(true);
+        if let Some(layer) = effect.layer() {
+            layer.setCornerRadius(14.0);
+            layer.setMasksToBounds(true);
+        }
+
+        let title_rect = CGRect::new(CGPoint::new(16.0, 38.0), CGSize::new(w - 32.0, 20.0));
+        let title_field = NSTextField::labelWithString(&NSString::from_str(""), mtm);
+        title_field.setFrame(title_rect);
+        title_field.setFont(Some(&NSFont::boldSystemFontOfSize(13.0)));
+        title_field.setTextColor(Some(&NSColor::labelColor()));
+        title_field.setMaximumNumberOfLines(1);
+
+        let body_rect = CGRect::new(CGPoint::new(16.0, 14.0), CGSize::new(w - 32.0, 20.0));
+        let body_field = NSTextField::labelWithString(&NSString::from_str(""), mtm);
+        body_field.setFrame(body_rect);
+        body_field.setFont(Some(&NSFont::systemFontOfSize(12.0)));
+        body_field.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        body_field.setMaximumNumberOfLines(1);
+
+        effect.addSubview(&title_field);
+        effect.addSubview(&body_field);
+        window.setContentView(Some(&effect));
+
+        Some(Self {
+            window,
+            title_field,
+            body_field,
+            hide_at: None,
+        })
+    }
+
+    fn show(&mut self, title: &str, body: &str, mtm: objc2_foundation::MainThreadMarker) {
+        use objc2_app_kit::NSScreen;
+        use objc2_core_foundation::CGPoint;
+        use objc2_foundation::NSString;
+
+        let w = 320.0_f64;
+        let h = 68.0_f64;
+        if let Some(s) = NSScreen::mainScreen(mtm) {
+            let f = s.visibleFrame();
+            self.window.setFrameOrigin(CGPoint::new(
+                f.origin.x + f.size.width - w - 16.0,
+                f.origin.y + f.size.height - h - 14.0,
+            ));
+        }
+        self.title_field.setStringValue(&NSString::from_str(title));
+        self.body_field.setStringValue(&NSString::from_str(body));
+        self.window.orderFrontRegardless();
+        self.hide_at = Some(std::time::Instant::now() + std::time::Duration::from_millis(2800));
+    }
+
+    fn tick(&mut self, mtm: objc2_foundation::MainThreadMarker) {
+        let pending = MAC_TOAST_QUEUE
+            .lock()
+            .ok()
+            .and_then(|mut q| q.pop());
+        if let Some((title, body)) = pending {
+            self.show(&title, &body, mtm);
+        }
+        if let Some(deadline) = self.hide_at
+            && std::time::Instant::now() >= deadline
+        {
+            self.window.orderOut(None);
+            self.hide_at = None;
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct MacDragMonitor {
+    last_change_count: isize,
+    last_trigger: Option<std::time::Instant>,
+}
+
+#[cfg(target_os = "macos")]
+impl MacDragMonitor {
+    fn new() -> Self {
+        Self {
+            last_change_count: Self::drag_change_count(),
+            last_trigger: None,
+        }
+    }
+
+    fn drag_change_count() -> isize {
+        use objc2_app_kit::{NSPasteboard, NSPasteboardNameDrag};
+        // SAFETY: `NSPasteboardNameDrag` is an AppKit global constant string.
+        let name = unsafe { NSPasteboardNameDrag };
+        let pb = NSPasteboard::pasteboardWithName(name);
+        pb.changeCount()
+    }
+
+    fn drag_has_file_url() -> bool {
+        use objc2_app_kit::{NSPasteboard, NSPasteboardNameDrag, NSPasteboardTypeFileURL};
+        // SAFETY: `NSPasteboardNameDrag` and `NSPasteboardTypeFileURL` are AppKit constants.
+        let (name, file_url_type) = unsafe { (NSPasteboardNameDrag, NSPasteboardTypeFileURL) };
+        let pb = NSPasteboard::pasteboardWithName(name);
+        let Some(types) = pb.types() else {
+            return false;
+        };
+        types.containsObject(file_url_type)
+    }
+
+    /// Returns `true` once when a new Finder/desktop file drag starts (left mouse held down).
+    fn poll_new_file_drag(&mut self) -> bool {
+        use objc2_app_kit::NSEvent;
+        let count = Self::drag_change_count();
+        if count == self.last_change_count {
+            return false;
+        }
+        self.last_change_count = count;
+        let left_down = (NSEvent::pressedMouseButtons() & 1) != 0;
+        if !left_down || !Self::drag_has_file_url() {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        if self
+            .last_trigger
+            .is_some_and(|prev| now.duration_since(prev) < std::time::Duration::from_secs(2))
+        {
+            return false;
+        }
+        self.last_trigger = Some(now);
+        true
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn macos_top_center_pos(win_w: f32) -> Option<[f32; 2]> {
+    use objc2_app_kit::NSScreen;
+    use objc2_foundation::MainThreadMarker;
+    let mtm = MainThreadMarker::new()?;
+    let screen = NSScreen::mainScreen(mtm)?;
+    let frame = screen.frame();
+    let x = ((frame.size.width as f32 - win_w) * 0.5).max(16.0);
+    Some([x, 42.0])
+}
+
+#[cfg(target_os = "macos")]
+fn init_macos_app() {
+    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+    use objc2_foundation::MainThreadMarker;
+    if let Some(mtm) = MainThreadMarker::new() {
+        let app = NSApplication::sharedApplication(mtm);
+        // Keep daemon as a lightweight menu-bar app (no persistent Dock icon).
+        let _ = app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+        app.finishLaunching();
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn pump_macos_run_loop(seconds: f64) {
+    use objc2_app_kit::{NSApplication, NSEventMask};
+    use objc2_foundation::{MainThreadMarker, NSDate, NSDefaultRunLoopMode};
+    let Some(mtm) = MainThreadMarker::new() else {
+        std::thread::sleep(std::time::Duration::from_secs_f64(seconds));
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    let until = NSDate::dateWithTimeIntervalSinceNow(seconds);
+    // SAFETY: `NSDefaultRunLoopMode` is a valid AppKit/Foundation run loop mode string.
+    let mode = unsafe { NSDefaultRunLoopMode };
+    if let Some(event) = app.nextEventMatchingMask_untilDate_inMode_dequeue(
+        NSEventMask::Any,
+        Some(&until),
+        mode,
+        true,
+    ) {
+        app.sendEvent(&event);
+        // Drain any immediately pending events without blocking.
+        while let Some(ev) = app.nextEventMatchingMask_untilDate_inMode_dequeue(
+            NSEventMask::Any,
+            None,
+            mode,
+            true,
+        ) {
+            app.sendEvent(&ev);
+        }
+    }
+    app.updateWindows();
+}
+
 #[cfg(not(target_os = "windows"))]
 pub fn wake_daemon_tray_loop() {}
 
@@ -418,6 +672,12 @@ pub fn run_daemon_tray_loop(
     on_quit: impl Fn() + Send + 'static,
 ) {
     let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+    #[cfg(target_os = "macos")]
+    init_macos_app();
+    #[cfg(target_os = "macos")]
+    let mut drag_monitor = MacDragMonitor::new();
+    #[cfg(target_os = "macos")]
+    let mut toast_hud = objc2_foundation::MainThreadMarker::new().and_then(MacToastHud::new);
     let mut cur_show = initial_show;
     let mut cur_mode = initial_mode;
     let mut tray: Option<AppTray> = AppTray::new(wake.clone(), cur_mode).ok();
@@ -456,6 +716,18 @@ pub fn run_daemon_tray_loop(
                 }
             }
         }
+        #[cfg(target_os = "macos")]
+        {
+            if let (Some(hud), Some(mtm)) = (&mut toast_hud, objc2_foundation::MainThreadMarker::new()) {
+                hud.tick(mtm);
+            }
+            if drag_monitor.poll_new_file_drag() {
+                tracing::info!("[tray-macos] global file drag detected; popping Drop Pocket");
+                on_show_send();
+            }
+            pump_macos_run_loop(0.06);
+        }
+        #[cfg(not(target_os = "macos"))]
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
 }

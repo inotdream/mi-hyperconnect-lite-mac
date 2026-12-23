@@ -277,20 +277,37 @@ fn open_gui(
     } else {
         "小米互联轻量版"
     };
+    let win_w = if cfg!(target_os = "macos") && initial_screen == Screen::SendFiles {
+        ui::SEND_WIN_W
+    } else {
+        ui::WIN_W
+    };
     let win_h = ui::clamped_window_height(match initial_screen {
+        Screen::SendFiles if cfg!(target_os = "macos") => ui::SEND_POCKET_H,
         Screen::SendFiles => send_mode.window_height(),
         other => other.window_height(),
     });
     let saved_pos = if initial_screen == Screen::SendFiles {
-        config.send_window_pos
+        if cfg!(target_os = "macos") {
+            None
+        } else {
+            config.send_window_pos
+        }
     } else {
         config.settings_window_pos
     };
-    let valid_pos =
-        saved_pos.and_then(|p| win32_window::clamp_pos_to_virtual_screen(p, ui::WIN_W, win_h));
+    let valid_pos = saved_pos
+        .and_then(|p| win32_window::clamp_pos_to_virtual_screen(p, win_w, win_h))
+        .or_else(|| {
+            #[cfg(target_os = "macos")]
+            if initial_screen == Screen::SendFiles {
+                return tray::macos_top_center_pos(win_w);
+            }
+            None
+        });
     let (rgba, iw, ih) = icon::build_brand_rgba(64);
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([ui::WIN_W, win_h])
+        .with_inner_size([win_w, win_h])
         .with_resizable(false)
         .with_decorations(false)
         .with_drag_and_drop(true)
@@ -300,6 +317,9 @@ fn open_gui(
             height: ih,
         })
         .with_title(title);
+    if initial_screen == Screen::SendFiles {
+        viewport = viewport.with_window_level(egui::WindowLevel::AlwaysOnTop);
+    }
     if let Some([x, y]) = valid_pos {
         viewport = viewport.with_position([x, y]);
     }

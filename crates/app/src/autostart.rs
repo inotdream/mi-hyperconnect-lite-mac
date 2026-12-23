@@ -1,4 +1,4 @@
-//! Cross-platform auto-start helper (Windows HKCU Run / Linux XDG autostart `.desktop`).
+//! Cross-platform auto-start helper (Windows HKCU Run / Linux XDG autostart `.desktop` / macOS LaunchAgent).
 use anyhow::Result;
 
 #[cfg(target_os = "windows")]
@@ -122,7 +122,47 @@ pub fn set_enabled(enabled: bool) -> Result<()> {
         }
         Ok(())
     }
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .ok_or_else(|| anyhow::anyhow!("cannot locate HOME directory"))?;
+        let dir = home.join("Library").join("LaunchAgents");
+        let file = dir.join("io.aurum807.mi-hyperconnect-lite.plist");
+        if enabled {
+            std::fs::create_dir_all(&dir)?;
+            let exe_escaped = exe
+                .to_string_lossy()
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
+            let content = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>io.aurum807.mi-hyperconnect-lite</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{exe_escaped}</string>
+        <string>--daemon</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <false/>
+</dict>
+</plist>
+"#
+            );
+            std::fs::write(&file, content)?;
+        } else if file.exists() {
+            std::fs::remove_file(file)?;
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     {
         let _ = (enabled, exe);
         Ok(())

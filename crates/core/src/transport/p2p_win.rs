@@ -13,16 +13,16 @@ use std::{
 };
 
 static P2P_ACTIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 static JOIN_IN_PROGRESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
 const P2P_SETTLE_GRACE: Duration = Duration::from_secs(9);
 
 /// Decides whether the post-join P2P watcher should exit, clean up the temporary WLAN profile,
 /// and release `JOIN_IN_PROGRESS`. Waits up to `grace` when `Direct` has not been observed yet
 /// so a phone cancelling before the watcher's first poll still triggers cleanup instead of leaking.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
 fn should_exit_p2p_watch(
     is_closed: bool,
     current_kind: Option<crate::session::LinkKind>,
@@ -46,10 +46,10 @@ pub fn is_p2p_busy() -> bool {
     P2P_ACTIVE_COUNT.load(Ordering::Acquire) > 0
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 struct P2pBusyGuard;
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 impl P2pBusyGuard {
     fn enter() -> Self {
         P2P_ACTIVE_COUNT.fetch_add(1, Ordering::AcqRel);
@@ -57,7 +57,7 @@ impl P2pBusyGuard {
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 impl Drop for P2pBusyGuard {
     fn drop(&mut self) {
         P2P_ACTIVE_COUNT.fetch_sub(1, Ordering::AcqRel);
@@ -1622,7 +1622,470 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+mod imp {
+    use super::WlanAdapterInfo;
+    use crate::{
+        Result,
+        protocol::messages::upgrade::{self, UpgradeOffer},
+        session::{LinkKind, Session, SessionEvent, SessionState, UpgradePhysicalParams},
+        transport::{lan::PhysicalIo, link::MEDIUM_P2P, net_bypass},
+    };
+    use anyhow::{Context, bail, ensure};
+    use std::{
+        net::{Ipv4Addr, SocketAddr},
+        process::Command,
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+    use tokio::sync::broadcast;
+
+    const JOIN_TIMEOUT: Duration = Duration::from_secs(16);
+
+    pub fn cleanup_stale_p2p_state() {}
+
+    /// Parses `networksetup -listallhardwareports` output to extract the Wi-Fi interface and MAC.
+    pub(super) fn parse_macos_hardware_ports(output: &str) -> Option<(String, String)> {
+        let mut in_wifi = false;
+        let mut device: Option<String> = None;
+        let mut mac: Option<String> = None;
+        for line in output.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                if in_wifi && let (Some(d), Some(m)) = (device.take(), mac.take()) {
+                    return Some((d, m));
+                }
+                in_wifi = false;
+                device = None;
+                mac = None;
+                continue;
+            }
+            if let Some(val) = trimmed.strip_prefix("Hardware Port:") {
+                in_wifi = val.trim().eq_ignore_ascii_case("Wi-Fi");
+            } else if in_wifi {
+                if let Some(val) = trimmed.strip_prefix("Device:") {
+                    let d = val.trim();
+                    if !d.is_empty() {
+                        device = Some(d.to_string());
+                    }
+                } else if let Some(val) = trimmed.strip_prefix("Ethernet Address:") {
+                    let m = val.trim();
+                    if !m.is_empty() && m != "(null)" {
+                        mac = Some(m.to_ascii_lowercase());
+                    }
+                }
+            }
+        }
+        if in_wifi && let (Some(d), Some(m)) = (device, mac) {
+            return Some((d, m));
+        }
+        None
+    }
+
+    fn current_airport_ssid(iface: &str) -> Option<String> {
+        let out = Command::new("/usr/sbin/networksetup")
+            .args(["-getairportnetwork", iface])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let prefix = format!("Current Wi-Fi Network: ");
+        let ssid = text.lines().find_map(|l| l.trim().strip_prefix(&prefix))?;
+        let ssid = ssid.trim();
+        if ssid.is_empty() || ssid == "<redacted>" {
+            None
+        } else {
+            Some(ssid.to_string())
+        }
+    }
+
+    pub fn detect_windows_wlan() -> Option<WlanAdapterInfo> {
+        let out = Command::new("/usr/sbin/networksetup")
+            .arg("-listallhardwareports")
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let (iface, mac) = parse_macos_hardware_ports(&text)?;
+        let connected_ssid = current_airport_ssid(&iface);
+        Some(WlanAdapterInfo {
+            interface_name: iface,
+            mac_address: mac,
+            connected_ssid,
+        })
+    }
+
+    fn validate_macos_p2p_offer(offer: &UpgradeOffer) -> Result<()> {
+        let ssid = offer.wifi.ssid.as_str();
+        ensure!(
+            !ssid.is_empty()
+                && ssid.len() <= 32
+                && !ssid.chars().any(char::is_control)
+                && ssid.starts_with("DIRECT-"),
+            "invalid P2P SSID"
+        );
+        let pwd = offer.wifi.password.as_str();
+        ensure!(
+            (8..=63).contains(&pwd.len()) && !pwd.chars().any(char::is_control),
+            "invalid P2P passphrase"
+        );
+        let ip = offer.wifi.kcp_ip;
+        ensure!(
+            ip.is_private() || ip.is_link_local(),
+            "P2P peer IP {ip} is not RFC1918/link-local"
+        );
+        ensure!(offer.wifi.kcp_port != 0, "P2P peer port is zero");
+        Ok(())
+    }
+
+    fn same_24(a: Ipv4Addr, b: Ipv4Addr) -> bool {
+        let ao = a.octets();
+        let bo = b.octets();
+        ao[0] == bo[0] && ao[1] == bo[1] && ao[2] == bo[2]
+    }
+
+    struct MacWifiGuard {
+        iface: String,
+        prev_ssid: Option<String>,
+        cleaned: bool,
+    }
+
+    impl MacWifiGuard {
+        fn cleanup(&mut self) {
+            if self.cleaned {
+                return;
+            }
+            self.cleaned = true;
+            if let Some(ref prev) = self.prev_ssid {
+                tracing::info!("[p2p-macos] restoring previous Wi-Fi network on {}", self.iface);
+                match Command::new("/usr/sbin/networksetup")
+                    .args(["-setairportnetwork", &self.iface, prev])
+                    .output()
+                {
+                    Ok(out) if out.status.success() => {
+                        tracing::info!("[p2p-macos] restored previous Wi-Fi network");
+                    }
+                    Ok(out) => {
+                        tracing::warn!(
+                            "[p2p-macos] failed to restore Wi-Fi network (status={}): {}",
+                            out.status,
+                            String::from_utf8_lossy(&out.stderr).trim()
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!("[p2p-macos] failed to run networksetup restore: {err}");
+                    }
+                }
+            }
+        }
+    }
+
+    impl Drop for MacWifiGuard {
+        fn drop(&mut self) {
+            self.cleanup();
+        }
+    }
+
+    fn join_softap_blocking(
+        iface: &str,
+        ssid: &str,
+        password: &str,
+        kcp_ip: Ipv4Addr,
+        deadline: Instant,
+    ) -> Result<(Ipv4Addr, MacWifiGuard)> {
+        let prev_ssid = current_airport_ssid(iface);
+        let guard = MacWifiGuard {
+            iface: iface.to_string(),
+            prev_ssid,
+            cleaned: false,
+        };
+        let out = Command::new("/usr/sbin/networksetup")
+            .args(["-setairportnetwork", iface, ssid, password])
+            .output()
+            .context("invoke networksetup -setairportnetwork")?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            bail!(
+                "networksetup failed (status={}): {} {}",
+                out.status,
+                stdout.trim(),
+                stderr.trim()
+            );
+        }
+        // Poll for DHCP address in the phone's SoftAP /24 subnet.
+        while Instant::now() < deadline {
+            if let Ok(ifaces) = if_addrs::get_if_addrs() {
+                for a in ifaces {
+                    if a.name == iface
+                        && let std::net::IpAddr::V4(ip) = a.ip()
+                        && same_24(ip, kcp_ip)
+                        && ip != kcp_ip
+                    {
+                        return Ok((ip, guard));
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        bail!("timed out waiting for DHCP address in P2P subnet {kcp_ip}/24 on {iface}");
+    }
+
+    async fn bind_and_connect_p2p_socket(
+        local_ip: Ipv4Addr,
+        peer: SocketAddr,
+        deadline: Instant,
+    ) -> Result<Arc<tokio::net::UdpSocket>> {
+        let retry_deadline = deadline.min(Instant::now() + Duration::from_secs(3));
+        loop {
+            match net_bypass::bind_udp_to_local(local_ip).await {
+                Ok(sock) => match sock.connect(peer).await {
+                    Ok(()) => return Ok(Arc::new(sock)),
+                    Err(err) if Instant::now() < retry_deadline => {
+                        tracing::debug!("[p2p-macos] connect {peer} retry: {err}");
+                    }
+                    Err(err) => return Err(err.into()),
+                },
+                Err(err) if Instant::now() < retry_deadline => {
+                    tracing::debug!("[p2p-macos] bind {local_ip} retry: {err}");
+                }
+                Err(err) => return Err(err.into()),
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    }
+
+    async fn handle_offer(
+        session: &Session,
+        full: u32,
+        offer: UpgradeOffer,
+        iface: String,
+        own_mac: String,
+        timeout: Duration,
+    ) -> Result<()> {
+        if !offer.medium.is_p2p() {
+            return Ok(());
+        }
+        validate_macos_p2p_offer(&offer)?;
+        if super::JOIN_IN_PROGRESS
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_err()
+        {
+            bail!("another P2P SoftAP join is already in progress");
+        }
+        struct JoinSlotGuard;
+        impl Drop for JoinSlotGuard {
+            fn drop(&mut self) {
+                super::JOIN_IN_PROGRESS.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        struct P2pJoinLease {
+            guard: MacWifiGuard,
+            _busy: super::P2pBusyGuard,
+            _slot: JoinSlotGuard,
+        }
+        let join_slot = JoinSlotGuard;
+        let busy_guard = super::P2pBusyGuard::enter();
+        let deadline = Instant::now() + timeout;
+        let ssid = offer.wifi.ssid.clone();
+        let password = offer.wifi.password.clone();
+        let kcp_ip = offer.wifi.kcp_ip;
+        let kcp_port = offer.wifi.kcp_port;
+        let server_id = offer.server_id.clone();
+
+        tracing::info!(
+            "[p2p-macos] joining phone GO ch={} via interface={iface}",
+            offer.wifi.channel
+        );
+        let iface_join = iface.clone();
+        let (local_ip, mut lease) = tokio::task::spawn_blocking(move || {
+            let res = join_softap_blocking(&iface_join, &ssid, &password, kcp_ip, deadline);
+            res.map(|(ip, guard)| {
+                (
+                    ip,
+                    P2pJoinLease {
+                        guard,
+                        _busy: busy_guard,
+                        _slot: join_slot,
+                    },
+                )
+            })
+        })
+        .await
+        .context("macOS P2P join worker panicked")??;
+
+        let peer_addr = SocketAddr::from((kcp_ip, kcp_port));
+        let socket = match bind_and_connect_p2p_socket(local_ip, peer_addr, deadline).await {
+            Ok(sock) => sock,
+            Err(e) => {
+                let _ = tokio::task::spawn_blocking(move || {
+                    lease.guard.cleanup();
+                    drop(lease);
+                })
+                .await;
+                return Err(e);
+            }
+        };
+        let tunnel_port = socket.local_addr().ok().map(|a| a.port());
+        let introduction = upgrade::introduction(
+            session.account().short_id().as_bytes(),
+            &server_id,
+            &own_mac,
+            offer.medium,
+        );
+        let remaining = deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_secs(4));
+
+        if let Err(e) = session
+            .upgrade_physical(UpgradePhysicalParams {
+                io: PhysicalIo {
+                    socket,
+                    peer: peer_addr,
+                    incoming: None,
+                },
+                medium: MEDIUM_P2P,
+                full,
+                introduction,
+                tunnel_port,
+                local: local_ip,
+                peer: kcp_ip,
+                timeout: remaining,
+            })
+            .await
+        {
+            let _ = session.cancel_link_upgrade(full).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                lease.guard.cleanup();
+                drop(lease);
+            })
+            .await;
+            return Err(e.context("attach secondary P2P physical link"));
+        }
+
+        tracing::info!(
+            "[p2p-macos] session={} secondary P2P link active",
+            session.log_id()
+        );
+
+        let sess_watch = session.clone();
+        let mut events = session.events();
+        tokio::spawn(async move {
+            let watch_started = Instant::now();
+            let mut observed_direct = sess_watch.link_kind() == Some(LinkKind::Direct);
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => {
+                        if super::should_exit_p2p_watch(
+                            sess_watch.is_closed(),
+                            sess_watch.link_kind(),
+                            &mut observed_direct,
+                            watch_started.elapsed(),
+                            super::P2P_SETTLE_GRACE,
+                        ) {
+                            break;
+                        }
+                    }
+                    ev = events.recv() => match ev {
+                        Ok(SessionEvent::State(SessionState::Active { kind })) => {
+                            if super::should_exit_p2p_watch(
+                                false,
+                                Some(kind),
+                                &mut observed_direct,
+                                watch_started.elapsed(),
+                                super::P2P_SETTLE_GRACE,
+                            ) {
+                                break;
+                            }
+                        }
+                        Ok(SessionEvent::Disconnected(_))
+                        | Err(broadcast::error::RecvError::Closed) => break,
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        _ => {}
+                    }
+                }
+            }
+            let _ = tokio::task::spawn_blocking(move || {
+                lease.guard.cleanup();
+                drop(lease);
+            })
+            .await;
+        });
+
+        Ok(())
+    }
+
+    pub fn spawn_inbound_p2p_handler(
+        session: Session,
+        wlan_iface: String,
+        own_mac: String,
+    ) -> tokio::task::JoinHandle<()> {
+        let mut events = session.events();
+        tokio::spawn(async move {
+            loop {
+                match events.recv().await {
+                    Ok(SessionEvent::LinkUpgrade {
+                        full,
+                        outgoing: false,
+                        frame,
+                        ..
+                    }) => match UpgradeOffer::decode(&frame) {
+                        Ok(Some(offer)) if offer.medium.is_p2p() => {
+                            let is_lan = session.link_kind() == Some(LinkKind::Lan);
+                            let prefer_p2p = session.prefer_p2p_upgrade();
+                            if is_lan && !prefer_p2p {
+                                tracing::info!(
+                                    "[p2p-macos] session={} skipping inbound P2P offer full={full} (LAN mode; high_speed_transfer=false)",
+                                    session.log_id()
+                                );
+                                let _ = session.cancel_link_upgrade(full).await;
+                                continue;
+                            }
+                            if let Err(err) = handle_offer(
+                                &session,
+                                full,
+                                offer,
+                                wlan_iface.clone(),
+                                own_mac.clone(),
+                                JOIN_TIMEOUT,
+                            )
+                            .await
+                            {
+                                tracing::warn!(
+                                    "[p2p-macos] session={} inbound P2P upgrade failed full={full}: {err:#}",
+                                    session.log_id()
+                                );
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            tracing::warn!(
+                                "[p2p-macos] session={} failed to decode LinkUpgrade offer full={full}: {err:#}",
+                                session.log_id()
+                            );
+                            let _ = session.cancel_link_upgrade(full).await;
+                        }
+                    },
+                    Ok(SessionEvent::Disconnected(_))
+                    | Err(broadcast::error::RecvError::Closed) => break,
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    _ => {}
+                }
+            }
+        })
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 mod imp {
     use super::WlanAdapterInfo;
     use crate::session::Session;

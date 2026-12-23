@@ -43,15 +43,7 @@ pub struct AppConfig {
 
 impl Default for AppConfig {
     fn default() -> Self {
-        let host = std::env::var("COMPUTERNAME")
-            .or_else(|_| std::env::var("HOSTNAME"))
-            .unwrap_or_else(|_| {
-                if cfg!(windows) {
-                    "Windows PC".into()
-                } else {
-                    "Linux PC".into()
-                }
-            });
+        let host = default_device_name();
         Self {
             receive_dir: paths::default_receive_dir(),
             auto_start: true,
@@ -74,6 +66,35 @@ impl Default for AppConfig {
 }
 
 static CONFIG_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn default_device_name() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("/usr/sbin/scutil")
+            .args(["--get", "ComputerName"])
+            .output()
+            && out.status.success()
+        {
+            let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !name.is_empty() && !name.chars().any(char::is_control) {
+                return name.chars().take(64).collect();
+            }
+        }
+        return "Mac".into();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::env::var("COMPUTERNAME")
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .unwrap_or_else(|_| {
+                if cfg!(windows) {
+                    "Windows PC".into()
+                } else {
+                    "Linux PC".into()
+                }
+            })
+    }
+}
 
 fn backup_corrupt_config(path: &std::path::Path, raw: &[u8]) -> Option<PathBuf> {
     let name = path.file_name()?.to_string_lossy();

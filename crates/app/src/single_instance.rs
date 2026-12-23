@@ -87,6 +87,12 @@ mod imp {
             .create(true)
             .truncate(false)
             .mode(0o600);
+        #[cfg(target_os = "macos")]
+        {
+            const O_NOFOLLOW: i32 = 0x0000_0100;
+            const O_CLOEXEC: i32 = 0x0100_0000;
+            opts.custom_flags(O_NOFOLLOW | O_CLOEXEC);
+        }
         #[cfg(target_os = "linux")]
         {
             const O_NOFOLLOW: i32 = 0o400000;

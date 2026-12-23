@@ -2502,13 +2502,162 @@ impl PopupSender {
     }
 }
 
+#[cfg(target_os = "macos")]
+mod mac_popup {
+    use super::PopupUpdate;
+
+    fn format_size(bytes: u64) -> String {
+        const KB: f64 = 1024.0;
+        const MB: f64 = 1024.0 * 1024.0;
+        const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+        let b = bytes as f64;
+        if b >= GB {
+            format!("{:.2} GB", b / GB)
+        } else if b >= MB {
+            format!("{:.1} MB", b / MB)
+        } else if b >= KB {
+            format!("{:.0} KB", b / KB)
+        } else {
+            format!("{bytes} B")
+        }
+    }
+
+    fn truncate_chars(s: &str, max: usize) -> String {
+        let mut out: String = s.chars().filter(|c| !c.is_control() || *c == ' ').take(max).collect();
+        if s.chars().count() > max {
+            out.push('…');
+        }
+        out
+    }
+
+    /// Serializes concurrent multi-device confirm dialogs so two incoming transfers
+    /// never stack unreadable modal dialogs on top of each other.
+    static CONFIRM_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Shows a native macOS frosted-glass floating HUD toast (zero Notification Center permission required).
+    pub fn notify(title: &str, subtitle: &str, body: &str) {
+        let heading = if subtitle.is_empty() {
+            truncate_chars(title, 48)
+        } else {
+            truncate_chars(subtitle, 48)
+        };
+        let body = truncate_chars(body, 96);
+        tracing::info!("[popup-macos] toast heading={heading:?} body={body:?}");
+        crate::tray::enqueue_macos_toast(heading, body);
+    }
+
+    /// Shows a native macOS confirmation dialog for an incoming file transfer.
+    /// Returns `true` only when the user explicitly clicks "接收"; times out after 45s (fail-closed).
+    pub fn confirm_offer(peer_label: &str, files_summary: &str, total_bytes: u64) -> bool {
+        let peer = truncate_chars(peer_label, 64);
+        let summary = truncate_chars(files_summary, 120);
+        let size = format_size(total_bytes);
+        let body = format!("来自「{peer}」\n{summary}（{size}）\n\n是否接收此文件？");
+        let script = r#"on run argv
+    set dlgBody to item 1 of argv
+    try
+        set res to display dialog dlgBody with title "小米互联轻量版" buttons {"拒绝", "接收"} default button "接收" cancel button "拒绝" giving up after 45
+        if gave up of res then
+            return "timeout"
+        end if
+        return button returned of res
+    on error number -128
+        return "cancel"
+    end try
+end run"#;
+        match std::process::Command::new("/usr/bin/osascript")
+            .args(["-e", script, "--", &body])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                let choice = String::from_utf8_lossy(&out.stdout);
+                choice.trim() == "接收"
+            }
+            Ok(out) => {
+                tracing::warn!(
+                    "[popup-macos] osascript confirm exited with status={}",
+                    out.status
+                );
+                false
+            }
+            Err(err) => {
+                tracing::warn!("[popup-macos] failed to launch osascript confirm: {err}");
+                false
+            }
+        }
+    }
+
+    pub fn handle_event(ev: PopupUpdate) {
+        match ev {
+            PopupUpdate::ConfirmOffer {
+                peer_label,
+                files_summary,
+                total_bytes,
+                reply,
+            } => {
+                tracing::info!(
+                    "[popup-macos] prompting confirm dialog for offer from {peer_label} ({total_bytes} bytes)"
+                );
+                let _ = std::thread::Builder::new()
+                    .name("mi-mac-confirm".into())
+                    .spawn(move || {
+                        // Present multi-device incoming confirmations one at a time cleanly.
+                        let _serial = CONFIRM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                        let accepted = confirm_offer(&peer_label, &files_summary, total_bytes);
+                        reply.reply(accepted);
+                    });
+            }
+            PopupUpdate::Clipboard(payload) => {
+                let dir = payload.direction.trim();
+                let subtitle = if dir.is_empty() || dir == "in" || dir == "recv" {
+                    "剪贴板已同步".to_string()
+                } else {
+                    format!("剪贴板 · {dir}")
+                };
+                let body = if !payload.preview.trim().is_empty() {
+                    payload.preview
+                } else if !payload.meta.trim().is_empty() {
+                    payload.meta
+                } else {
+                    payload.kind
+                };
+                notify("小米互联轻量版", &subtitle, &body);
+            }
+            PopupUpdate::Transfer(Some(s)) if s.done || s.failed => {
+                let is_recv = s.direction.contains("收") || s.direction == "in" || s.direction == "recv";
+                let subtitle = if s.failed {
+                    if is_recv { "文件接收失败" } else { "文件发送失败" }
+                } else if is_recv {
+                    "文件接收完成"
+                } else {
+                    "文件发送完成"
+                };
+                let body = if !s.filename.trim().is_empty() {
+                    s.filename
+                } else {
+                    s.status.clone()
+                };
+                notify("小米互联轻量版", subtitle, &body);
+            }
+            PopupUpdate::Transfer(_) => {}
+        }
+    }
+}
+
 #[cfg(not(target_os = "windows"))]
 pub fn spawn_popup_thread() -> PopupSender {
     let (tx, rx) = std::sync::mpsc::sync_channel::<PopupUpdate>(MAX_POPUP_CHANNEL);
     let _ = std::thread::Builder::new()
-        .name("mi-popup-stub".into())
+        .name("mi-popup-host".into())
         .spawn(move || {
             while let Ok(ev) = rx.recv() {
+                #[cfg(target_os = "macos")]
+                {
+                    mac_popup::handle_event(ev);
+                }
+                #[cfg(not(target_os = "macos"))]
                 match ev {
                     PopupUpdate::ConfirmOffer {
                         peer_label, reply, ..

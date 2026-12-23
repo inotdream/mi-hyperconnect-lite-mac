@@ -124,6 +124,12 @@ struct GithubAssetDto {
 pub fn expected_asset_name() -> &'static str {
     if cfg!(target_os = "windows") {
         "mi-hyperconnect-win64.zip"
+    } else if cfg!(target_os = "macos") {
+        if cfg!(target_arch = "aarch64") {
+            "mi-hyperconnect-macos-arm64.tar.gz"
+        } else {
+            "mi-hyperconnect-macos-x86_64.tar.gz"
+        }
     } else {
         "mi-hyperconnect-linux-x86_64.tar.gz"
     }

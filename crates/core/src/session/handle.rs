@@ -148,6 +148,11 @@ impl Session {
         let task_session = session.clone();
         let handle = tokio::spawn(async move {
             if let Err(error) = actor.run().await {
+                tracing::warn!(
+                    target: "session",
+                    "[session] session={} actor exited with error: {error:#}",
+                    task_session.log_id()
+                );
                 let _ = task_session
                     .inner
                     .events

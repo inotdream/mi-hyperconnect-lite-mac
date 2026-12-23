@@ -236,6 +236,12 @@ pub(crate) fn open_private_append_file(path: &Path) -> std::io::Result<std::fs::
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
+        #[cfg(target_os = "macos")]
+        {
+            // Darwin (XNU): O_NOFOLLOW = 0x0100, O_CLOEXEC = 0x0100_0000.
+            const OPEN_FLAGS: i32 = 0x0000_0100 | 0x0100_0000;
+            opts.custom_flags(OPEN_FLAGS);
+        }
         #[cfg(target_os = "linux")]
         {
             // Linux `O_NOFOLLOW` and `O_CLOEXEC` vary by architecture; only pass verified constants
