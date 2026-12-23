@@ -5,26 +5,26 @@
 <h1 align="center">小米互联轻量版 · Mi HyperConnect Lite (Rust)</h1>
 
 <p align="center">
-  <b>Same drop, standalone &amp; ultra-light — native Xiaomi HyperConnect file transfer (50–60 MB/s) &amp; cross-device clipboard sync on Windows &amp; Linux with zero official binaries.</b><br>
-  <b>同样的互传，彻底独立更轻盈 —— Rust 原生驱动小米互联多设备同时在线、双向互传（实测最快 50–60 MB/s）与剪贴板同步，零原厂二进制与零 OpenSSL（仅内置 skywind3000/kcp 单文件 C 实现 ikcp.c），v2.2.2 实测常驻约 22.2 MB（专用内存约 3.8 MB）。</b>
+  <b>Same drop, standalone &amp; ultra-light — native Xiaomi HyperConnect file transfer (50–60 MB/s) &amp; cross-device clipboard sync on macOS, Windows &amp; Linux with zero official binaries.</b><br>
+  <b>同样的互传，彻底独立更轻盈 —— Rust 原生驱动小米互联多设备同时在线、双向互传与剪贴板同步，现已深度适配 macOS (Apple Silicon) 原生体验（Apple HIG 分区界面、全局拖拽闪传浮窗、毛玻璃通知条、一键 `.app` 打包），零原厂二进制与零 OpenSSL。</b>
 </p>
 
 <p align="center">
-  <a href="https://github.com/Aurum807/mi-hyperconnect-lite/releases/latest">下载最新版</a> ·
-  <a href="#界面预览">界面预览</a> ·
-  <a href="#核心亮点">核心亮点</a> ·
-  <a href="#架构与性能基准">性能基准</a> ·
-  <a href="#快速安装推荐">快速安装</a> ·
+  <a href="https://github.com/inotdream/mi-hyperconnect-lite-mac">项目主页</a> ·
+  <a href="#macos-原生适配亮点">macOS 特性</a> ·
+  <a href="#平台功能矩阵">平台矩阵</a> ·
+  <a href="#macos-源码编译与一键打包推荐">macOS 安装</a> ·
+  <a href="#快速安装推荐">Windows / Linux 安装</a> ·
   <a href="#常见问题排查">常见问题</a> ·
   <a href="CHANGELOG.md">更新日志</a>
 </p>
 
 <p align="center">
-  <img alt="Platform Windows and Linux" src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-0078D4">
+  <img alt="Platform macOS Windows and Linux" src="https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-007AFF">
   <img alt="Peak Speed 50-60 MB/s" src="https://img.shields.io/badge/Peak%20Speed-50--60%20MB%2Fs-F59E0B">
-  <img alt="Daemon RAM 22.2MB (v2.2.2)" src="https://img.shields.io/badge/RAM-~22.2%20MB%20(Private%20~3.8%20MB)-16A34A">
+  <img alt="Daemon RAM 12.6-22.2MB" src="https://img.shields.io/badge/RAM-~13--22%20MB-16A34A">
   <img alt="No Official Binaries or OpenSSL" src="https://img.shields.io/badge/Binaries-Zero%20Official%20%7C%20No%20OpenSSL-2563EB">
-  <img alt="Release v2.4.0" src="https://img.shields.io/badge/Release-v2.4.0-6366F1">
+  <img alt="Release v2.4.0-mac" src="https://img.shields.io/badge/Release-v2.4.0--mac-6366F1">
   <img alt="License MIT" src="https://img.shields.io/badge/License-MIT-0EA5E9">
 </p>
 
@@ -42,7 +42,17 @@
 > - **发现与握手隐私提示**：局域网 mDNS 发现（`_lyra-mdns._udp.local.`，`AppData`）仅浏览并解析对端广播的设备名、KCP 端口与设备类型（不注册 mDNS 服务，也不解析或携带 `uid_feature`）；但在建立连接后的 `PhysicalSync` 握手中，Lyra 协议会携带 `account_id`（`uid` 的大写 SHA-256 十六进制摘要）前 4 个 ASCII 十六进制字符（16 位）作为账号匹配特征。同局域网设备若发起连接或嗅探，可能获知公开设备证书或对该短前缀做离线比对，因此建议仅在可信的专用局域网（Private Network）中使用。诊断反馈报告的自动脱敏（用户名、常见令牌、局域网 IP、IPv6、MAC、邮箱等）为尽力而为，公开分享前请人工复核。
 
 > [!IMPORTANT]
-> 本项目底层协议与 framing 定义基于 MIT 开源项目 [ZeroFormStudio/HyperClix](https://github.com/ZeroFormStudio/HyperClix) 与 `skywind3000/kcp`（详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)）。
+> 本仓库基于 MIT 开源项目 [Aurum807/mi-hyperconnect-lite](https://github.com/Aurum807/mi-hyperconnect-lite) 深度扩展 macOS 原生适配；底层协议与 framing 定义基于 [ZeroFormStudio/HyperClix](https://github.com/ZeroFormStudio/HyperClix) 与 `skywind3000/kcp`（详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)）。
+
+---
+
+## macOS 原生适配亮点
+
+- **Apple HIG 视觉与 3 分区架构**：采用 macOS 系统设置 Inset-Grouped 浅色风格（`480 × 620` 紧凑窗口、左上角红点关闭按钮、顶部 Apple 分段导航），拆分为 **「设备与传输」「传输与剪贴板」「通用」** 三个清晰分区，支持中文字体自动回退（`MiSans` / `PingFang` / `Alibaba PuHuiTi` / `STHeiti`）。
+- **全局拖拽自动弹出「小米闪传」浮窗（Drop Pocket）**：通过 macOS `NSPasteboardNameDrag` 监听访达/桌面文件拖拽（无需辅助功能权限），拖起文件时自动在屏幕顶部居中弹出置顶小窗；单台设备在线松手即秒传，多台设备在线展示双行完整设备名圆球选择器。
+- **原生毛玻璃悬浮通知条 & 多设备接收确认弹窗**：剪贴板同步与文件传输完成通过原生 AppKit（`NSWindow` + `NSVisualEffectView`）在屏幕右上角弹出圆角毛玻璃提示条（不抢焦点、无需系统通知权限、勿扰模式照常可见）；收到文件时弹出原生「拒绝 / 接收」确认对话框并支持多设备串行排队。
+- **彻底打通 macOS ↔ 国行 HyperOS 双向互传**：修复 macOS BSD Socket UDP `EISCONN (os error 56)` 握手错误，通过 `networksetup` 声明 `WifiCapabilities` 消除国行 HyperOS **`36018`** 拒收错误（默认纯局域网 8 通道加密传输不断 Wi-Fi，也可按需开启热点直连）。
+- **纯菜单栏驻留 & 一键 `.app` 打包**：后台进程以 `NSApplicationActivationPolicy::Accessory` 静默驻留顶部菜单栏（实测常驻仅约 `12.6 MB` 内存），支持 `LaunchAgent` 开机自启、自动读取 `scutil --get ComputerName` 真实 Mac 名称，并提供 [`scripts/package-macos.sh`](scripts/package-macos.sh) 一键生成带图标、本地网络/Bonjour 权限声明和 ad-hoc 签名的 `Mi HyperConnect Lite.app`。
 
 ---
 
@@ -114,17 +124,19 @@ powershell -ExecutionPolicy Bypass -File scripts\bench-memory.ps1 -SampleSeconds
 
 ### 平台功能矩阵
 
-| 功能 | Windows 10/11 x64 | Linux x86_64 |
-| :--- | :---: | :---: |
-| 局域网 mDNS 发现 / 多设备同时在线 | ✅ | ✅ |
-| 局域网双向互传 / 跨设备剪贴板 | ✅ | ✅ |
-| `IP_UNICAST_IF` 物理网卡直连绕过代理 | ✅ | —（按系统路由） |
-| 5 GHz Wi-Fi Direct SoftAP 接收（`wlanapi.dll`） | ✅ | —（仅 LAN 模式） |
-| `Zone.Identifier`（Mark-of-the-Web）安全标记 | ✅（NTFS） | — |
-| 私有文件权限保护 | DPAPI 加密凭证 + 受保护 DACL（`D:P`） | 目录 `0700` / 文件 `0600` |
-| 原生高 DPI 圆角悬浮窗（`MiSans` + `ab_glyph`） | ✅ | —（日志输出） |
-| 资源管理器经典右键菜单 / 发送到入口 | ✅ | — |
-| 系统托盘交互 | 双击模式带右键菜单（打开/发送/退出）；右键模式直开设置 | 带菜单（支持显示图标） |
+| 功能 | macOS (Apple Silicon) | Windows 10/11 x64 | Linux x86_64 |
+| :--- | :---: | :---: | :---: |
+| 局域网 mDNS 发现 / 多设备同时在线 | ✅ | ✅ | ✅ |
+| 局域网双向互传 / 跨设备剪贴板（文字 + 图片） | ✅ | ✅ | ✅ |
+| 国行 HyperOS `WifiCapabilities`（消除 `36018`） | ✅（`networksetup`） | ✅（`wlanapi.dll`） | —（仅 LAN） |
+| 5 GHz Wi-Fi Direct SoftAP 接入 | ✅（可选开关） | ✅（`wlanapi.dll`） | — |
+| 拖拽文件自动弹出闪传浮窗（Drop Pocket） | ✅（置顶松手即发） | —（右键/发送窗口） | — |
+| 剪贴板 / 传输悬浮通知 | ✅（原生毛玻璃 HUD） | ✅（Win32 圆角悬浮窗） | —（日志输出） |
+| 来文件接收确认弹窗 | ✅（原生对话框 + 排队） | ✅（Win32 卡片） | —（需自动接收） |
+| 开机自启 | ✅（`LaunchAgent`） | ✅（`HKCU Run`） | ✅（XDG `.desktop`） |
+| 系统托盘 / 菜单栏交互 | ✅（顶部菜单栏左键菜单） | ✅（双击/右键模式） | ✅（带菜单） |
+| `IP_UNICAST_IF` 绕过代理 / 资源管理器右键菜单 | — | ✅ | — |
+| 私有文件权限保护 | 目录 `0700` / 文件 `0600` + `O_NOFOLLOW` | DPAPI + 受保护 DACL | 目录 `0700` / 文件 `0600` |
 
 ### 分层架构
 
@@ -133,6 +145,27 @@ powershell -ExecutionPolicy Bypass -File scripts\bench-memory.ps1 -SampleSeconds
 | **线协议层** | `crates/proto` (`mi-proto`) | `prost` 0.14 编译的 Lyra / Auth / Mirror / MiExpress TLV 与 RustCrypto `AES-256-GCM` 帧加密 |
 | **独立协议核** | `crates/core` (`mi-core`) | 常驻 `MdnsWatcher`、无锁提示 KCP/LAN 传输（内置 `skywind3000/kcp` 单文件 `ikcp.c`）、P-256 ECDH/ECDSA 双向认证、`AES-128-GCM`（MiExpress）/ `AES-256-GCM`（通用）、扫码登录、MiShare 双向传输、Universal Clipboard、5 MB 自动轮转日志 |
 | **桌面端与守护进程** | `crates/app` (`mi-hyperconnect`) | `--daemon` 守护 + 认证 loopback IPC + Win32 托盘双击唤起 + 原生 DPI 抗锯齿悬浮窗 + 浅色 `egui` 设置中心 + 日志诊断器 |
+
+---
+
+## macOS 源码编译与一键打包（推荐）
+
+需要 macOS 12+、Xcode Command Line Tools、`protoc` 与 Rust ≥ 1.92：
+
+```bash
+# 1. 安装依赖（Homebrew）
+brew install rust protobuf
+
+# 2. 克隆源码并一键编译打包为 .app（自动生成图标、Info.plist 权限并 ad-hoc 签名）
+git clone https://github.com/inotdream/mi-hyperconnect-lite-mac.git
+cd mi-hyperconnect-lite-mac
+./scripts/package-macos.sh
+
+# 3. 直接打开（或拖入 /Applications 文件夹）
+open "dist/Mi HyperConnect Lite.app"
+```
+
+> 首次打开若系统弹出「允许访问本地网络上的设备」，请点击 **允许**；如收到手机发来的文件超时，可在设置页「传输与剪贴板」中开启 **「高速直连（Wi-Fi Direct）」**。
 
 ---
 
