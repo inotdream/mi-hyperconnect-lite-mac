@@ -1,5 +1,24 @@
 # Changelog
 
+## v2.4.1 (2026-12-24)
+
+**修复 Wi-Fi 直连升级协商早退回旧 LAN 导致发送失败（Issue #18）· 优化防火墙直连子网规则 · 合入 PR #12 弹窗层级与子进程复用改进**
+
+### 协议与网络修复（Issue #18）
+- **修复 `UpgradeState::Client` 过早超时回退旧 LAN IP（`crates/core/src/session/actor.rs`）**：将 `UPGRADE_LAN_FALLBACK_DEADLINE` 由 `8s` 提升至 `24s`（严格覆盖 `p2p_win::DEFAULT_P2P_JOIN_TIMEOUT = 14s` 以及 DHCP/DAD 重试与物理链路接入余量，同时保持 `<= UPGRADE_CLIENT_DEADLINE = 30s`），避免 PC 切入手机 5 GHz SoftAP 过程中提前终止升级并回退到已断线的旧 LAN 地址。
+- **增加已失效 LAN IP 回退保护（`crates/core/src/session/actor/logical.rs`）**：Windows 下执行 `fallback_quick_peer_port_to_lan` 前先校验原 LAN IPv4 是否仍绑定在活跃网卡；若网卡已脱离原 LAN，则跳过绑定并输出告警，避免向手机返回不可达的旧 LAN 端口。
+- **防火墙配置脚本补充 Wi-Fi 直连热点子网规则（`scripts/package-release.ps1`）**：`scripts\config-firewall.ps1` 在原有 `Private / LocalSubnet` 规则之外，新增仅面向 `mi-hyperconnect.exe` 的 `Public / 192.168.49.0/24`（`MiHyperConnectLite-Rust-P2P-TCP` / `UDP`）入站放行规则，解决 Windows 将 `DIRECT-*` 临时热点默认识别为「公用网络」时拦截 `192.168.49.x` 媒体包导致关联超时的问题（卸载 `-Remove` 同步移除全部 4 条规则）。
+- **机型提示**：部分强依赖 `medium=32` 的机型（如 Xiaomi 15 Ultra）在普通路由器局域网下若关闭「高速传输（Wi-Fi 直连）」可能拒绝在 LAN 完成媒体关联；此类机型请在非热点局域网场景开启该开关，或直接连接手机个人热点使用。
+
+### 界面与 IPC 改进（PR #12，感谢 @FitzzZOwO）
+- **修复子弹窗层级被主界面遮挡（`crates/app/src/ui.rs`）**：为「局域网设备」「运行日志」「日志诊断与反馈」三个弹窗补充 `.order(egui::Order::Foreground)`。
+- **避免重复拉起发送窗口并回收 Linux 子进程（`crates/app/src/ipc.rs`）**：已有 `--send-ui` 客户端在线时仅广播聚焦而不再重复 spawn；非 Windows 平台新增 `spawn_reaped()` 避免僵尸进程。
+
+### 测试补充
+- 新增 `session::actor::logical::tests::upgrade_lan_fallback_deadline_covers_p2p_join_timeout` 单测，防止 `UPGRADE_LAN_FALLBACK_DEADLINE` 再次回退到小于 `JOIN_TIMEOUT`。
+
+---
+
 ## v2.4.0 (2026-12-23)
 
 **新增自动检查更新与国内镜像源滑块 · 「高速传输（Wi-Fi 直连）」默认局域网/热点优先 · DPAPI 凭证加密与五轮审查加固**

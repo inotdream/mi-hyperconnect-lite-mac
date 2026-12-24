@@ -33,7 +33,10 @@ const MAX_UNAUTH_INBOUND_LOGICALS: usize = 8;
 pub(super) const MAX_ACCEPTED_CHANNELS: usize = 64;
 const DEFAULT_UNAUTH_DEADLINE: Duration = Duration::from_secs(15);
 pub(super) const UPGRADE_CLIENT_DEADLINE: Duration = Duration::from_secs(30);
-pub(super) const UPGRADE_LAN_FALLBACK_DEADLINE: Duration = Duration::from_secs(8);
+/// Must stay strictly above `p2p_win::DEFAULT_P2P_JOIN_TIMEOUT` (14s) plus
+/// DHCP/DAD retry and secondary physical-link attach margin, while remaining
+/// within `UPGRADE_CLIENT_DEADLINE`.
+pub(super) const UPGRADE_LAN_FALLBACK_DEADLINE: Duration = Duration::from_secs(24);
 const ACCEPTED_CHANNEL_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const ACTOR_TICK_INTERVAL: Duration = Duration::from_millis(50);
 

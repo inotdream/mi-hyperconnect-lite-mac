@@ -385,26 +385,46 @@ impl PhysicalActor {
         if should_fallback {
             c.upgrade = UpgradeState::None;
             if let Some(request) = c.quick_peer_port.take() {
-                tracing::info!(
-                    target: "session",
-                    "[session] session={} falling back quick_peer_port to active LAN carrier full={full} service={}",
-                    self.session.log_id(),
-                    c.service
-                );
-                match sdk::decode_quick_peer_port(&request) {
-                    Ok((id, key)) => {
-                        if let Err(error) = self.respond_peer_port(&mut c, id, &key).await {
+                #[cfg(target_os = "windows")]
+                let lan_ip_gone = {
+                    let (local_ip, _) = self.route_for(0);
+                    !local_ip.is_unspecified()
+                        && !local_ip.is_loopback()
+                        && crate::transport::net_bypass::interface_index_for_ipv4(local_ip)
+                            .is_none()
+                };
+                #[cfg(not(target_os = "windows"))]
+                let lan_ip_gone = false;
+                if lan_ip_gone {
+                    let (local_ip, _) = self.route_for(0);
+                    tracing::warn!(
+                        target: "session",
+                        "[session] session={} skipping quick_peer_port LAN fallback full={full} service={}: local LAN IP {local_ip} is no longer assigned",
+                        self.session.log_id(),
+                        c.service
+                    );
+                } else {
+                    tracing::info!(
+                        target: "session",
+                        "[session] session={} falling back quick_peer_port to active LAN carrier full={full} service={}",
+                        self.session.log_id(),
+                        c.service
+                    );
+                    match sdk::decode_quick_peer_port(&request) {
+                        Ok((id, key)) => {
+                            if let Err(error) = self.respond_peer_port(&mut c, id, &key).await {
+                                tracing::warn!(
+                                    target: "session",
+                                    "[session] quick_peer_port LAN fallback failed full={full}: {error:#}"
+                                );
+                            }
+                        }
+                        Err(error) => {
                             tracing::warn!(
                                 target: "session",
-                                "[session] quick_peer_port LAN fallback failed full={full}: {error:#}"
+                                "[session] quick_peer_port LAN fallback decode failed full={full}: {error:#}"
                             );
                         }
-                    }
-                    Err(error) => {
-                        tracing::warn!(
-                            target: "session",
-                            "[session] quick_peer_port LAN fallback decode failed full={full}: {error:#}"
-                        );
                     }
                 }
             }
@@ -697,6 +717,19 @@ mod tests {
     use super::*;
     use crate::protocol::service;
     use crate::session::{LinkKind, MEDIUM_P2P};
+
+    #[test]
+    fn upgrade_lan_fallback_deadline_covers_p2p_join_timeout() {
+        let join_timeout = crate::transport::p2p_win::DEFAULT_P2P_JOIN_TIMEOUT;
+        assert!(
+            super::super::UPGRADE_LAN_FALLBACK_DEADLINE > join_timeout + Duration::from_secs(6),
+            "UPGRADE_LAN_FALLBACK_DEADLINE ({:?}) must exceed P2P join timeout ({join_timeout:?}) plus DHCP/DAD margin",
+            super::super::UPGRADE_LAN_FALLBACK_DEADLINE
+        );
+        assert!(
+            super::super::UPGRADE_LAN_FALLBACK_DEADLINE <= super::super::UPGRADE_CLIENT_DEADLINE
+        );
+    }
 
     #[test]
     fn inbound_p2p_decision_respects_lan_first_and_hotspot_gateway() {
