@@ -744,6 +744,28 @@ pub fn spawn_send_window(files: &[PathBuf]) {
     focus_or_spawn_send_window(files);
 }
 
+/// Spawn the macOS auto-dismissing Drop Pocket (`--send-ui --drop-pocket`) when a global
+/// file drag is detected. Closes automatically if the user releases the mouse without dropping.
+#[cfg(target_os = "macos")]
+pub fn focus_or_spawn_drop_pocket() {
+    let Some(probe) = crate::single_instance::acquire_send() else {
+        return;
+    };
+    drop(probe);
+    if !spawn_window_cooldown_ok(&LAST_SEND_SPAWN) {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--send-ui").arg("--drop-pocket");
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    spawn_reaped(cmd, "failed to launch drop pocket");
+}
+
 struct SendClientGuard(Arc<AtomicUsize>);
 impl Drop for SendClientGuard {
     fn drop(&mut self) {

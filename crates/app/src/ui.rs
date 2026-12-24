@@ -97,6 +97,8 @@ pub enum SendUiMode {
     ContextMenu,
     /// Launched from Settings / Tray or transitioned after a right-click send completes.
     InApp,
+    /// Auto-popped on macOS Finder file drag; auto-dismisses when drag is cancelled or finishes.
+    DropPocket,
 }
 
 impl SendUiMode {
@@ -104,6 +106,7 @@ impl SendUiMode {
         match self {
             SendUiMode::ContextMenu => WIN_H_SEND_CONTEXT,
             SendUiMode::InApp => WIN_H_SEND,
+            SendUiMode::DropPocket => SEND_POCKET_H,
         }
     }
 }
@@ -158,6 +161,8 @@ pub struct MiApp {
     connected_peers: Vec<(std::net::Ipv4Addr, u16)>,
     send_queue: Vec<PathBuf>,
     send_mode: SendUiMode,
+    pocket_opened_at: std::time::Instant,
+    pocket_release_seen_at: Option<std::time::Instant>,
     send_awaiting_result: bool,
     send_awaiting_since: Option<std::time::Instant>,
     send_result_overlay: Option<(bool, String, std::time::Instant)>,
@@ -349,6 +354,8 @@ impl MiApp {
             connected_peers,
             send_queue: initial_send_files,
             send_mode,
+            pocket_opened_at: std::time::Instant::now(),
+            pocket_release_seen_at: None,
             send_awaiting_result: false,
             send_awaiting_since: None,
             send_result_overlay: None,
@@ -2631,6 +2638,10 @@ impl MiApp {
             if std::time::Instant::now() >= expires_at {
                 self.send_result_overlay = None;
                 self.transfer = None;
+                if self.send_mode == SendUiMode::DropPocket {
+                    self.close_or_hide(ctx);
+                    return;
+                }
             } else {
                 ctx.request_repaint_after(std::time::Duration::from_millis(80));
                 let (card, _) = ui.allocate_exact_size(Vec2::new(width, 282.0), Sense::hover());
@@ -2716,6 +2727,32 @@ impl MiApp {
                     std::time::Instant::now(),
                 );
                 ctx.request_repaint_after(std::time::Duration::from_millis(80));
+            }
+        }
+
+        // 4b. Auto-dismiss Drop Pocket if it was opened by a global file drag and the user
+        //     released the mouse button without dropping any file into the pocket.
+        if self.send_mode == SendUiMode::DropPocket
+            && self.send_queue.is_empty()
+            && frame_dropped.is_empty()
+            && !self.send_awaiting_result
+            && self.send_result_overlay.is_none()
+        {
+            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+            let mouse_down = crate::tray::is_left_mouse_down();
+            if !mouse_down
+                && !hovering_drop
+                && self.pocket_opened_at.elapsed() >= std::time::Duration::from_millis(450)
+            {
+                let released_at = *self
+                    .pocket_release_seen_at
+                    .get_or_insert_with(std::time::Instant::now);
+                if released_at.elapsed() >= std::time::Duration::from_millis(350) {
+                    self.close_or_hide(ctx);
+                    return;
+                }
+            } else {
+                self.pocket_release_seen_at = None;
             }
         }
 
@@ -2847,28 +2884,29 @@ impl MiApp {
                 );
             }
 
-            if resp.clicked()
-                && !self.send_awaiting_result
-                && let Some(files) = rfd::FileDialog::new().pick_files()
-            {
-                if let Some(ref ep) = single_target
-                    && let Some(d) = &self.daemon
-                {
-                    let ok = d
-                        .tx
-                        .try_send(DaemonCommand::SendFiles(ep.clone(), files))
-                        .is_ok();
-                    handle_send_dispatch_result(
-                        ok,
-                        &mut self.send_awaiting_result,
-                        &mut self.send_awaiting_since,
-                        &mut self.send_result_overlay,
-                        std::time::Instant::now(),
-                    );
-                } else {
-                    for f in files {
-                        if !self.send_queue.contains(&f) {
-                            self.send_queue.push(f);
+            if resp.clicked() && !self.send_awaiting_result {
+                // User explicitly clicked to pick files; keep window open until done.
+                self.send_mode = SendUiMode::InApp;
+                if let Some(files) = rfd::FileDialog::new().pick_files() {
+                    if let Some(ref ep) = single_target
+                        && let Some(d) = &self.daemon
+                    {
+                        let ok = d
+                            .tx
+                            .try_send(DaemonCommand::SendFiles(ep.clone(), files))
+                            .is_ok();
+                        handle_send_dispatch_result(
+                            ok,
+                            &mut self.send_awaiting_result,
+                            &mut self.send_awaiting_since,
+                            &mut self.send_result_overlay,
+                            std::time::Instant::now(),
+                        );
+                    } else {
+                        for f in files {
+                            if !self.send_queue.contains(&f) {
+                                self.send_queue.push(f);
+                            }
                         }
                     }
                 }

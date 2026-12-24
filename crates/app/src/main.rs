@@ -41,6 +41,10 @@ struct Cli {
     #[arg(long, num_args = 0..)]
     send_ui: Option<Vec<PathBuf>>,
 
+    /// Auto-dismiss Drop Pocket mode (closes automatically when a drag is cancelled or completes).
+    #[arg(long)]
+    drop_pocket: bool,
+
     /// Print status, active account, and discovered LAN Xiaomi devices.
     #[arg(long)]
     status: bool,
@@ -169,7 +173,9 @@ fn main() -> Result<()> {
             let _ = ipc::ping_existing_send(&files);
             return Ok(());
         };
-        let send_mode = if files.is_empty() {
+        let send_mode = if cli.drop_pocket {
+            SendUiMode::DropPocket
+        } else if files.is_empty() {
             SendUiMode::InApp
         } else {
             SendUiMode::ContextMenu

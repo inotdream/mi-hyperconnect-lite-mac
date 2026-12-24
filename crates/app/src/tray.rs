@@ -601,6 +601,12 @@ impl MacDragMonitor {
 }
 
 #[cfg(target_os = "macos")]
+pub fn is_left_mouse_down() -> bool {
+    use objc2_app_kit::NSEvent;
+    (NSEvent::pressedMouseButtons() & 1) != 0
+}
+
+#[cfg(target_os = "macos")]
 pub fn macos_top_center_pos(win_w: f32) -> Option<[f32; 2]> {
     use objc2_app_kit::NSScreen;
     use objc2_foundation::MainThreadMarker;
@@ -723,7 +729,7 @@ pub fn run_daemon_tray_loop(
             }
             if drag_monitor.poll_new_file_drag() {
                 tracing::info!("[tray-macos] global file drag detected; popping Drop Pocket");
-                on_show_send();
+                crate::ipc::focus_or_spawn_drop_pocket();
             }
             pump_macos_run_loop(0.06);
         }
