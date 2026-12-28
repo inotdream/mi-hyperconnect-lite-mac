@@ -2,239 +2,206 @@
   <img src="docs/images/logo.svg" width="96" alt="Mi HyperConnect Lite">
 </p>
 
-<h1 align="center">小米互联轻量版 · Mi HyperConnect Lite (Rust)</h1>
+<h1 align="center">小米互联轻量版 · Mi HyperConnect Lite (macOS Edition)</h1>
 
 <p align="center">
-  <b>Same drop, standalone &amp; ultra-light — native Xiaomi HyperConnect file transfer (50–60 MB/s) &amp; cross-device clipboard sync on macOS, Windows &amp; Linux with zero official binaries.</b><br>
-  <b>同样的互传，彻底独立更轻盈 —— Rust 原生驱动小米互联多设备同时在线、双向互传与剪贴板同步，现已深度适配 macOS (Apple Silicon) 原生体验（Apple HIG 分区界面、全局拖拽闪传浮窗、毛玻璃通知条、一键 `.app` 打包），零原厂二进制与零 OpenSSL。</b>
+  <b>Rust 原生小米互联桌面端（macOS 深度适配版）</b><br>
+  <b>50–60 MB/s 双向互传 · 跨网蓝牙剪贴板 · 无线投屏控屏 · 内置 AI MCP Server · 零官方闭源二进制</b>
 </p>
 
 <p align="center">
   <a href="https://github.com/inotdream/mi-hyperconnect-lite-mac">项目主页</a> ·
-  <a href="#macos-原生适配亮点">macOS 特性</a> ·
-  <a href="#平台功能矩阵">平台矩阵</a> ·
-  <a href="#macos-源码编译与一键打包推荐">macOS 安装</a> ·
-  <a href="#快速安装推荐">Windows / Linux 安装</a> ·
-  <a href="#常见问题排查">常见问题</a> ·
-  <a href="CHANGELOG.md">更新日志</a>
+  <a href="#核心功能">核心功能</a> ·
+  <a href="#ai-mcp-控制手机">AI MCP 控机</a> ·
+  <a href="#快速安装与打包">安装与打包</a> ·
+  <a href="#使用说明与网络场景">网络场景</a> ·
+  <a href="#命令行参数">命令行参数</a> ·
+  <a href="#常见问题排查">常见问题</a>
 </p>
 
 <p align="center">
-  <img alt="Platform macOS Windows and Linux" src="https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-007AFF">
+  <img alt="Platform macOS Apple Silicon" src="https://img.shields.io/badge/macOS-Apple%20Silicon%20Native-007AFF">
+  <img alt="Also supports Windows and Linux" src="https://img.shields.io/badge/Cross--Platform-macOS%20%7C%20Windows%20%7C%20Linux-4B5563">
+  <img alt="Built-in MCP Server" src="https://img.shields.io/badge/MCP-AI%20Phone%20Control-7C3AED">
   <img alt="Peak Speed 50-60 MB/s" src="https://img.shields.io/badge/Peak%20Speed-50--60%20MB%2Fs-F59E0B">
-  <img alt="Daemon RAM 12.6-22.2MB" src="https://img.shields.io/badge/RAM-~13--22%20MB-16A34A">
-  <img alt="No Official Binaries or OpenSSL" src="https://img.shields.io/badge/Binaries-Zero%20Official%20%7C%20No%20OpenSSL-2563EB">
-  <img alt="Release v2.4.1-mac" src="https://img.shields.io/badge/Release-v2.4.1--mac-6366F1">
+  <img alt="Daemon RAM ~13-22MB" src="https://img.shields.io/badge/Daemon%20RAM-~13--22%20MB-16A34A">
   <img alt="License MIT" src="https://img.shields.io/badge/License-MIT-0EA5E9">
 </p>
 
-<p align="center">
-  <b>反馈与建议</b>：使用过程中有任何问题、Bug 反馈或功能建议，欢迎在设置页点击「解析日志 → 复制反馈报告」后发邮件至 <a href="mailto:lizijin542@gmail.com"><b>lizijin542@gmail.com</b></a>，或在 GitHub 提交 Issue。
-</p>
-
-> [!WARNING]
-> **非官方 / 合规与定位说明**
-> - 本项目为**个人开源、非商业**的独立协议兼容实现，与小米公司无任何隶属、授权或合作关系。
-> - 仓库与 Release **不包含**任何小米官方闭源二进制、DLL、驱动或官方 Logo 商标资产；使用本项目自绘双向箭头图标（`docs/images/logo.svg`）。
-> - **与旧版 `v1.4.x` 的明确边界**：旧版 `v1.4.x` 是基于官方 `MiPcContinuity.exe`（约 1 GB 安装体）的轻量外壳；自 `v2.0.0` 起已用 **Rust 原生协议栈** 重写（零官方闭源依赖，仅内置 `skywind3000/kcp` 单文件 C 实现 `ikcp.c`），**完全脱离原版独立运行**。若电脑仍安装原版小米互联，建议先停用/卸载原版，避免双服务端口与会话冲突。
-> - **官方来源与签名说明**：本项目仅通过 [GitHub Releases](https://github.com/Aurum807/mi-hyperconnect-lite/releases) 发布，无任何第三方下载站。因暂未购买商业代码签名证书，下载后可能触发 Windows SmartScreen 提示；请先核对 Release 附带的 **`SHA256SUMS.txt`**，右键 `.zip` 属性勾选「解除锁定」后再解压，也可从源码本机编译。
-> - **隐私与最小权限**：账号凭证、设备私钥与配置保存在本机私有目录（`%LOCALAPPDATA%\aurum807\mi-hyperconnect-lite\`）。私有**文件**写入（`write_private_file_sync` / `open_private_append_file`）在 Windows 上会为该文件句柄设置受保护 DACL（`D:P(A;;FA;;;SY)(A;;FA;;;{sid})`，若设置失败会记录告警并继续），并拒绝符号链接/重解析点；Windows 下**目录**创建仅校验非重解析点，未单独对目录本身设置受保护 DACL（Linux/Unix 下目录为 `0700` 并校验属主与权限位，私有文件为 `0600`，支持架构上的追加文件附加 `O_NOFOLLOW | O_CLOEXEC`）。接收落盘的文件在 NTFS 分区自动写入 `Zone.Identifier`（Mark-of-the-Web，`ZoneId=3`）以保留 SmartScreen 提示。mDNS 发现会过滤虚拟/TUN/VPN/PPP/`198.18.0.0/15`/`192.168.49.0/24` 接口，仅绑定可用局域网 IPv4 接口；出站 LAN UDP/KCP 与 MiExpress TCP 绑定本机物理网卡 IPv4（Windows 附加 `IP_UNICAST_IF`）。**入站 MiExpress TCP** 监听 `0.0.0.0:0` 临时端口，但在 `accept` 层严格限制来源仅允许当前会话已认证对端 IPv4、本机地址/可用局域网接口（兼容 Clash/Mihomo 等本地透明代理）与 `198.18.0.0/15` fake-IP 代理来源，且每个分块仍经临时密钥 `AES-128-GCM` 认证加密。
-> - **发现与握手隐私提示**：局域网 mDNS 发现（`_lyra-mdns._udp.local.`，`AppData`）仅浏览并解析对端广播的设备名、KCP 端口与设备类型（不注册 mDNS 服务，也不解析或携带 `uid_feature`）；但在建立连接后的 `PhysicalSync` 握手中，Lyra 协议会携带 `account_id`（`uid` 的大写 SHA-256 十六进制摘要）前 4 个 ASCII 十六进制字符（16 位）作为账号匹配特征。同局域网设备若发起连接或嗅探，可能获知公开设备证书或对该短前缀做离线比对，因此建议仅在可信的专用局域网（Private Network）中使用。诊断反馈报告的自动脱敏（用户名、常见令牌、局域网 IP、IPv6、MAC、邮箱等）为尽力而为，公开分享前请人工复核。
-
 > [!IMPORTANT]
-> 本仓库基于 MIT 开源项目 [Aurum807/mi-hyperconnect-lite](https://github.com/Aurum807/mi-hyperconnect-lite) 深度扩展 macOS 原生适配；底层协议与 framing 定义基于 [ZeroFormStudio/HyperClix](https://github.com/ZeroFormStudio/HyperClix) 与 `skywind3000/kcp`（详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)）。
+> 本项目基于 MIT 开源项目 [Aurum807/mi-hyperconnect-lite](https://github.com/Aurum807/mi-hyperconnect-lite)（已同步至上游 `v2.4.1`）深度扩展 **macOS 原生适配、CoreBluetooth 蓝牙跨网发现、无线投屏与内置 MCP Server**；底层协议与 framing 参考 [ZeroFormStudio/HyperClix](https://github.com/ZeroFormStudio/HyperClix) 与 `skywind3000/kcp`（详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)）。
 
 ---
 
-## macOS 原生适配亮点
+## 核心功能
 
-- **Apple HIG 视觉与 3 分区架构**：采用 macOS 系统设置 Inset-Grouped 浅色风格（`480 × 620` 紧凑窗口、左上角红点关闭按钮、顶部 Apple 分段导航），拆分为 **「设备与传输」「传输与剪贴板」「通用」** 三个清晰分区，支持中文字体自动回退（`MiSans` / `PingFang` / `Alibaba PuHuiTi` / `STHeiti`）。
-- **全局拖拽自动弹出「小米闪传」浮窗（Drop Pocket）**：通过 macOS `NSPasteboardNameDrag` 监听访达/桌面文件拖拽（无需辅助功能权限），拖起文件时自动在屏幕顶部居中弹出置顶小窗；单台设备在线松手即秒传，多台设备在线展示双行完整设备名圆球选择器。
-- **原生毛玻璃悬浮通知条 & 多设备接收确认弹窗**：剪贴板同步与文件传输完成通过原生 AppKit（`NSWindow` + `NSVisualEffectView`）在屏幕右上角弹出圆角毛玻璃提示条（不抢焦点、无需系统通知权限、勿扰模式照常可见）；收到文件时弹出原生「拒绝 / 接收」确认对话框并支持多设备串行排队。
-- **彻底打通 macOS ↔ 国行 HyperOS 双向互传**：修复 macOS BSD Socket UDP `EISCONN (os error 56)` 握手错误，通过 `networksetup` 声明 `WifiCapabilities` 消除国行 HyperOS **`36018`** 拒收错误（默认纯局域网 8 通道加密传输不断 Wi-Fi，也可按需开启热点直连）。
-- **纯菜单栏驻留 & 一键 `.app` 打包**：后台进程以 `NSApplicationActivationPolicy::Accessory` 静默驻留顶部菜单栏（实测常驻仅约 `12.6 MB` 内存），支持 `LaunchAgent` 开机自启、自动读取 `scutil --get ComputerName` 真实 Mac 名称，并提供 [`scripts/package-macos.sh`](scripts/package-macos.sh) 一键生成带图标、本地网络/Bonjour 权限声明和 ad-hoc 签名的 `Mi HyperConnect Lite.app`。
+### 1. 高速双向文件互传（含全局拖拽闪传浮窗）
+- **局域网 8 通道加密传输 + 可选 Wi-Fi Direct**：默认走局域网 8 通道 `AES-128-GCM` 加密 MiExpress TCP（不断开 Wi-Fi），也可在设置中开启高速直连（5 GHz SoftAP），峰值速度可达 **50–60 MB/s**。
+- **彻底解决国行 HyperOS 兼容问题**：修复 macOS BSD Socket `EISCONN (os error 56)`，通过 `networksetup` 声明 `WifiCapabilities` 消除国行 **`36018`** 拒收错误。
+- **全局拖拽自动弹出「小米闪传」浮窗（Drop Pocket）**：无需辅助功能权限，通过 `NSPasteboardNameDrag` 监听访达/桌面拖起文件动作，自动在屏幕顶部弹出置顶小窗；松手即发，取消拖拽或发送完成自动收起。
+- **原生来文件确认弹窗**：收到手机发来的文件时弹出 macOS 原生「拒绝 / 接收」弹窗，多台设备同时发文件自动串行排队处理。
 
----
+### 2. 跨设备剪贴板（支持 Wi-Fi 与蓝牙跨网同步）
+- **同局域网**：支持文字与图片双向无回声实时同步。
+- **跨网络（蓝牙 BLE）**：基于 macOS **CoreBluetooth（`btleplug`）** 主动扫描同账号小米设备（`0xFCC0`/`0xFC66` + 账号 UID 哈希过滤）。即使手机走 **5G 流量**、Mac 连公司 Wi-Fi（甚至开着 **Clash/VPN `utun*` TUN**），只要在蓝牙范围内即可自动建链并同步文字剪贴板。
+- **个人热点主机自动发现**：Mac 连手机个人热点时，自动通过蓝牙握手换取热点网关上的 Lyra 端口并升级为局域网直连，解决热点主机不广播 mDNS 的问题。
+- **原生毛玻璃通知条（HUD）**：剪贴板同步与传输完成时在屏幕右上角弹出原生 AppKit 毛玻璃提示条（不抢焦点、无需通知权限、勿扰模式照常可见）。
 
-## 界面预览
+### 3. 无线投屏与键鼠控屏（macOS）
+- 支持通过小米 `CAST` 控制通道 + `WFD`（RTSP/RTP + H.264/HEVC + FFmpeg 解码）将手机屏幕无线投屏至 Mac 独立窗口。
+- 支持鼠标点击、拖拽滑动、滚轮滚动，以及窗口底部 **返回 / 主页 / 多任务** 导航按键，自动跟随手机横竖屏旋转。
+- 仅蓝牙连接时点击投屏会立即给出清晰的中文提示（需同 Wi-Fi 或连手机热点），避免干等超时。
 
-延续简洁清爽的 **浅色模式三步向导 + 可扩展设置中心**，新增独立 **发送文件** 窗口（支持拖拽、文件夹与多设备直发）；全部窗口启用 Windows 11 原生 DWM 圆角与 `Per-Monitor V2` 高 DPI 抗锯齿渲染。
-
-<table>
-  <tr>
-    <th align="center">① 账号登录</th>
-    <th align="center">② 功能与设置</th>
-    <th align="center">③ 启动运行</th>
-    <th align="center">④ 日志诊断与反馈</th>
-    <th align="center">⑤ 发送文件窗口</th>
-  </tr>
-  <tr>
-    <td align="center"><img src="docs/images/step-1-login.png" width="175" alt="第一界面：账号登录"></td>
-    <td align="center"><img src="docs/images/step-2-settings.png" width="175" alt="第二界面：功能与设置"></td>
-    <td align="center"><img src="docs/images/step-3-launch.png" width="175" alt="第三界面：启动运行"></td>
-    <td align="center"><img src="docs/images/step-4-diagnostics.png" width="175" alt="日志诊断与反馈"></td>
-    <td align="center"><img src="docs/images/step-5-send.png" width="175" alt="独立发送文件窗口"></td>
-  </tr>
-  <tr>
-    <td align="center"><sub>内置小米账号扫码登录<br>实时加载昵称与圆形头像</sub></td>
-    <td align="center"><sub>接收目录、剪贴板/悬浮窗<br>自启、托盘与右键菜单开关</sub></td>
-    <td align="center"><sub>汇总确认后转入纯后台<br>释放全部 GPU/字体内存</sub></td>
-    <td align="center"><sub>手动解析常见失败原因<br>一键复制脱敏反馈报告</sub></td>
-    <td align="center"><sub>拖拽文件/文件夹直发<br>右键与「发送到」一键唤起</sub></td>
-  </tr>
-</table>
-
-<sub>*预览图为内置 <code>--preview-step 1|2|3|4|5|6</code> 导出的真实渲染界面（<code>6</code> 为右键紧凑发送模式），采用示例演示数据，不含任何个人隐私信息。*</sub>
+### 4. 原生 macOS 体验与极低资源占用
+- **Apple HIG 浅色分区界面**：`480 × 620` Inset-Grouped 风格，清晰分为 **「设备与传输」「传输与剪贴板」「通用」** 三个标签页，设备卡片明确标注 `● 局域网已连接` 与 `● 蓝牙已连接 · 跨网文字剪贴板`。
+- **菜单栏轻驻留**：后台守护进程（`--daemon`）以 `Accessory` 模式静默驻留菜单栏，关闭设置窗口即释放全部 GPU 与字体内存，常驻内存仅约 **13–22 MB**，支持 `LaunchAgent` 开机自启。
+- **多设备同时在线**：支持同时连接多台手机 / 平板并独立维护剪贴板与传输会话。
 
 ---
 
-## 核心亮点
+## AI MCP 控制手机
 
-- **多设备同时在线 & 彻底脱离原版（v2.2.2 实测 ~22.2 MB 内存 / 专用 ~3.8 MB）**：后台采用多设备并行会话池，手机、平板等多台小米设备可同时建立 Lyra 会话并同时看到电脑；关闭设置/发送窗口后 GPU 与字体内存立即归零，空载平均 CPU 低至 **0.00%–0.31%**。
-- **开代理 / TUN 也能走物理网卡直连**：通过 Windows `GetIpAddrTable` / `GetIfEntry` 过滤 TUN/PPP/虚拟网卡（即使被重命名），并在全部 LAN UDP/KCP 与 MiExpress TCP 出站套接字上设置 `IP_UNICAST_IF`，让局域网互传流量绕过 Clash / Mihomo / sing-box 等代理或 TUN 路由直连物理网卡，无需关闭系统代理。
-- **双模式浅色「发送文件」窗口 + 球状设备排列 + 资源管理器全套入口**：支持第一层「发送到 → 小米互联发送」、第二层经典菜单「显示更多选项 → 用小米互联发送」（紧凑模式仅显示文件名与设备球，点击即发并在完成时展示 2 秒蓝勾/红叉覆盖层后自动切回可添加文件模式）、系统托盘首项「发送文件...」及设置页顶部快捷按钮。
-- **窗口位置记忆 & 托盘「双击 / 右键」滑块**：分别记忆设置窗口与发送窗口位置（多屏边界自动钳制且多进程互不覆盖）；设置页支持切换托盘「左键双击打开设置」或「右键单击直达设置」（Windows 下两种模式均不弹右键菜单，发送文件与退出入口均集成在设置中心内）。
-- **彻底打通真双向互传（实测最快 `50–60 MB/s` · 原生 Windows `wlanapi.dll`）**：自动声明 `WifiCapabilities (0x00601840)` 并通过原生 `wlanapi.dll`（主路径经 `WlanSetProfile` 无子进程拉起，WPA2 口令仅驻留内存不落盘；仅当 `wlanapi.dll` 打开或设置失败回退隐藏 `netsh wlan` 时，才会用受当前用户 + SYSTEM 保护 DACL 写入 `%TEMP%\mi-p2p-<uuid>.xml` 并在命令返回后立即删除，主守护进程启动时会清理超过 5 分钟的残留 `mi-p2p-*.xml` 与孤立 `MiHC-P2P-*` 配置）临时接入手机 5 GHz SoftAP（`DIRECT-...`），搭配 `AES-128-GCM` `opt-level=3`、原地加解密、4 MB TCP 缓冲与 8 通道异步写入管线，实测传输峰值速度可达 **`50–60 MB/s`**，传完自动恢复原 Wi-Fi，**全程不断有线网**；无无线网卡的台式机保持纯 LAN 模式。
-- **统一 `MiSans` 字体 + `ab_glyph` 自适应超清悬浮窗**：主界面与悬浮窗优先加载系统 `MiSans`，悬浮窗采用纯 Rust `ab_glyph` 光栅化（`12 px` 利落圆角、笔画均匀无模糊），依据设备名长度动态加宽卡片避免机型截断，并支持多行文本预览、`58×58` 圆角图片缩略图与多端剪贴板无回声中继。
-- **设置页内置「解析日志 / 日志诊断与反馈」**：手动扫描本地 `daemon.log`（若存在亦涵盖 `ui.log` / `cli.log`），一键识别 `36018`、TCP 超时、mDNS 异常、证书错误、防火墙缺失与右键菜单状态，并生成自动脱敏的 Markdown 报告（尽力而为，公开分享前建议复核）方便反馈。
-- **零侵入与跨平台**：全部 OpenSSL 调用已替换为 RustCrypto（`p256` / `ecdsa` / `x509-cert` / `aes-gcm`），零官方二进制 / OpenSSL / FFmpeg / .NET 运行库依赖（仅内置 `skywind3000/kcp` 单文件 C 实现 `ikcp.c`），原生面向 **Windows & Linux**。
+`mi-hyperconnect` 内置标准 **MCP（Model Context Protocol）JSON-RPC 2.0 stdio Server**，通过本地双向 HMAC 鉴权 IPC 复用后台已认证会话，可让 **Antigravity / Claude Desktop / Cursor / Codex** 等 AI 客户端直接“看懂”手机屏幕并操控手机。
 
----
+### 提供的 MCP 工具（共 9 个）
 
-## 架构与性能基准
+| 工具名 | 说明 | 所需连接 |
+| :--- | :--- | :---: |
+| `list_devices` | 列出已发现/已连接设备及当前能力（`lan` / `ble` / `direct`） | Wi-Fi / 蓝牙 |
+| `phone_screenshot` | 截取当前手机实时画面（JPEG + 像素尺寸与横竖屏信息） | 同 Wi-Fi / 热点 |
+| `phone_tap` | 点击屏幕（`0..1` 归一化比例或像素坐标均可） | 同 Wi-Fi / 热点 |
+| `phone_long_press` | 长按屏幕（默认 600ms，支持 100–3000ms） | 同 Wi-Fi / 热点 |
+| `phone_swipe` | 从起点滑动到终点（可配置时长与步数） | 同 Wi-Fi / 热点 |
+| `phone_nav` | 发送系统导航键：`back` / `home` / `recents` | 同 Wi-Fi / 热点 |
+| `phone_set_clipboard` | 写入 Mac 剪贴板并同步到所有已连接手机（适合输入中文） | Wi-Fi / 蓝牙 |
+| `phone_send_file` | 发送本机文件到指定手机 | 同 Wi-Fi / 热点 |
+| `phone_stop_mirror` | 关闭无窗口投屏解码器并释放资源（不断开手机连接） | 同 Wi-Fi / 热点 |
 
-### 实测基准（可复现脚本）
+### 接入配置示例
 
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts\bench-memory.ps1 -SampleSeconds 10
+在你的 MCP 客户端配置文件中添加：
+
+```json
+{
+  "mcpServers": {
+    "mi-hyperconnect": {
+      "command": "/Users/你的用户名/mi-hyperconnect-lite/dist/Mi HyperConnect Lite.app/Contents/MacOS/mi-hyperconnect",
+      "args": ["--mcp"]
+    }
+  }
+}
 ```
 
-测试环境：Windows 11 x64（125% DPI），已卸载原版小米互联服务，关闭设置窗口后纯 `--daemon` 空载采样 10 秒：
-
-| 版本 / 模式 | 分发体积 | Working Set | Private WS | Commit | 空载平均 CPU | 外部依赖 |
-| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| 官方原版 `hyperConnect.exe` | ~1,026 MB | ~670 MB | — | — | — | Electron + 闭源 DLL |
-| 旧版 C# 壳 `v1.4.2` + `MiPcContinuity.exe` | 225 KB + 193.3 MB 引擎 | 104.7 MB | 58.3 MB | — | — | .NET 4.x + 原版安装 |
-| `v2.0.0` Rust 后台 (`--daemon`) | 9.80 MB | 21.1–26.6 MB | 3.11–4.70 MB | 4.06–4.70 MB | 0.63% | 零原厂 / 零 OpenSSL |
-| `v2.1.0` Rust 后台 (`--daemon`) | 9.89 MB | 22.39 MB | 3.15 MB | 4.12 MB | 0.16% | 仅系统 DLL |
-| `v2.2.0` Rust 后台 (`--daemon`) | 10.0 MB | 20.18 MB | 2.67 MB | 3.54 MB | 0.00% | 仅系统 DLL |
-| **`v2.2.2` Rust 后台 (`--daemon`)** | **10.23 MB** | **22.20 MB** | **3.75 MB** | **4.79 MB** | **0.31%** | **仅系统 DLL** |
-
-> 性能口径说明：上表 Rust 后台内存数据为 **关闭设置窗口后纯 `--daemon` 空闲监听状态**（未连接活跃传输）采样 10 秒所得；已连接与传输中峰值内存未单独做自动化采样；当前版本 `v2.4.1` 含后续安全与可靠性加固，尚未单独复测内存基线。实测传输峰值速度 **`50–60 MB/s`**（Wi-Fi Direct 5 GHz SoftAP / 局域网 8 通道加密 MiExpress TCP；不同手机、路由器与无线网卡环境会有差异）。
-
-### 平台功能矩阵
-
-| 功能 | macOS (Apple Silicon) | Windows 10/11 x64 | Linux x86_64 |
-| :--- | :---: | :---: | :---: |
-| 局域网 mDNS 发现 / 多设备同时在线 | ✅ | ✅ | ✅ |
-| 局域网双向互传 / 跨设备剪贴板（文字 + 图片） | ✅ | ✅ | ✅ |
-| 国行 HyperOS `WifiCapabilities`（消除 `36018`） | ✅（`networksetup`） | ✅（`wlanapi.dll`） | —（仅 LAN） |
-| 5 GHz Wi-Fi Direct SoftAP 接入 | ✅（可选开关） | ✅（`wlanapi.dll`） | — |
-| 拖拽文件自动弹出闪传浮窗（Drop Pocket） | ✅（置顶松手即发） | —（右键/发送窗口） | — |
-| 剪贴板 / 传输悬浮通知 | ✅（原生毛玻璃 HUD） | ✅（Win32 圆角悬浮窗） | —（日志输出） |
-| 来文件接收确认弹窗 | ✅（原生对话框 + 排队） | ✅（Win32 卡片） | —（需自动接收） |
-| 开机自启 | ✅（`LaunchAgent`） | ✅（`HKCU Run`） | ✅（XDG `.desktop`） |
-| 系统托盘 / 菜单栏交互 | ✅（顶部菜单栏左键菜单） | ✅（双击/右键模式） | ✅（带菜单） |
-| `IP_UNICAST_IF` 绕过代理 / 资源管理器右键菜单 | — | ✅ | — |
-| 私有文件权限保护 | 目录 `0700` / 文件 `0600` + `O_NOFOLLOW` | DPAPI + 受保护 DACL | 目录 `0700` / 文件 `0600` |
-
-### 分层架构
-
-| 分层 | Crate / 组件 | 职责 |
-| :--- | :--- | :--- |
-| **线协议层** | `crates/proto` (`mi-proto`) | `prost` 0.14 编译的 Lyra / Auth / Mirror / MiExpress TLV 与 RustCrypto `AES-256-GCM` 帧加密 |
-| **独立协议核** | `crates/core` (`mi-core`) | 常驻 `MdnsWatcher`、无锁提示 KCP/LAN 传输（内置 `skywind3000/kcp` 单文件 `ikcp.c`）、P-256 ECDH/ECDSA 双向认证、`AES-128-GCM`（MiExpress）/ `AES-256-GCM`（通用）、扫码登录、MiShare 双向传输、Universal Clipboard、5 MB 自动轮转日志 |
-| **桌面端与守护进程** | `crates/app` (`mi-hyperconnect`) | `--daemon` 守护 + 认证 loopback IPC + Win32 托盘双击唤起 + 原生 DPI 抗锯齿悬浮窗 + 浅色 `egui` 设置中心 + 日志诊断器 |
+> [!NOTE]
+> - 启动 MCP 前请先运行 **`Mi HyperConnect Lite.app`**（确保后台守护进程在线）。
+> - 首次调用 `phone_screenshot` 或触控工具时，HyperOS 会在手机端弹出一次 **「确认投屏」** 授权框；点击允许后，只要会话不断，AI 即可连续截屏并执行点击、滑动、返回与文字粘贴操作。
 
 ---
 
-## macOS 源码编译与一键打包（推荐）
+## 使用说明与网络场景
 
-需要 macOS 12+、Xcode Command Line Tools、`protoc` 与 Rust ≥ 1.92：
+| 当前网络环境 | 设备发现方式 | 文字剪贴板 | 图片剪贴板 | 双向传文件 | 无线投屏 / AI 控机 |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **同一 Wi-Fi（含代理/TUN 开启）** | mDNS + BLE 辅助 | ✅ | ✅ | ✅ | ✅ |
+| **Mac 连手机个人热点** | BLE 握手 + 热点网关 | ✅ | ✅ | ✅ | ✅ |
+| **不同网络（如手机 5G + Mac Wi-Fi）** | CoreBluetooth BLE | ✅ | ❌ | ❌ | ❌ |
+
+---
+
+## 快速安装与打包
+
+### macOS（Apple Silicon，推荐）
+
+环境依赖：macOS 12+、Xcode Command Line Tools、`rust`（≥ 1.92）、`protobuf`（`protoc`）、`ffmpeg`（投屏与 MCP 截图解码需要）。
 
 ```bash
-# 1. 安装依赖（Homebrew）
-brew install rust protobuf
+# 1. 安装依赖
+brew install rust protobuf ffmpeg
 
-# 2. 克隆源码并一键编译打包为 .app（自动生成图标、Info.plist 权限并 ad-hoc 签名）
+# 2. 克隆仓库并一键编译打包 .app（自动生成图标、本地网络/蓝牙权限声明并 ad-hoc 签名）
 git clone https://github.com/inotdream/mi-hyperconnect-lite-mac.git
 cd mi-hyperconnect-lite-mac
 ./scripts/package-macos.sh
 
-# 3. 直接打开（或拖入 /Applications 文件夹）
+# 3. 启动应用（也可拖入 /Applications）
 open "dist/Mi HyperConnect Lite.app"
 ```
 
-> 首次打开若系统弹出「允许访问本地网络上的设备」，请点击 **允许**；如收到手机发来的文件超时，可在设置页「传输与剪贴板」中开启 **「高速直连（Wi-Fi Direct）」**。
+首次启动时，请允许系统的 **「本地网络」** 与 **「蓝牙」** 权限请求，并在界面中完成小米账号扫码登录。
 
----
+### Windows / Linux 从源码编译
 
-## 快速安装（推荐）
-
-### 方式一：下载 Release 一键包（无需配置环境）
-
-1. **建议先停用/卸载原版小米互联**（如无安装可跳过），避免原版 `micont_service` / `MiPcContinuityService` 冲突。
-2. 前往 [**GitHub Releases**](https://github.com/Aurum807/mi-hyperconnect-lite/releases/latest) 下载 **`mi-hyperconnect-win64.zip`**（Linux 用户下载 **`mi-hyperconnect-linux-x86_64.tar.gz`**）与 **`SHA256SUMS.txt`**（本地打包脚本产物为 `MiHyperConnectLite-v2.4.1-win64.zip`；完整变更见 [CHANGELOG.md](CHANGELOG.md)）。
-3. **核对校验值（推荐）**：
-   ```powershell
-   Get-FileHash -Algorithm SHA256 .\mi-hyperconnect-win64.zip
-   ```
-4. **解除锁定并完整解压**：右键 `.zip` → **属性 → 勾选底部「解除锁定」→ 确定**，解压到固定目录（切勿在压缩包内直接运行）。
-5. 双击 **`启动小米互联轻量版.bat`**（或 `mi-hyperconnect.exe`），按三步向导扫码登录、选择接收目录并点击「启动服务并关闭窗口」。
-6. **（可选）防火墙放行**：若手机/平板向电脑发文件超时，可运行包内的 **`配置防火墙放行(可选).bat`**，仅对 `mi-hyperconnect.exe` 添加「专用网络 / 本地子网」TCP+UDP 入站放行规则（绝不关闭系统全局防火墙）。
-
-### 方式二：从源码自行编译（Windows / Linux）
-
-需要 **Rust ≥ 1.92**（`edition = "2024"`、`rust-version = "1.92"`）、`protoc`（Protobuf 编译器）与 C 编译器（编译内置 `skywind3000/kcp` 的 `ikcp.c`）：
-
-```powershell
-git clone https://github.com/Aurum807/mi-hyperconnect-lite.git
-cd mi-hyperconnect-lite
+```bash
+git clone https://github.com/inotdream/mi-hyperconnect-lite-mac.git
+cd mi-hyperconnect-lite-mac
 cargo test --workspace
 cargo build --release
 ```
 
-Linux 用户需先安装 `protobuf-compiler pkg-config libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libwayland-dev libdbus-1-dev libxdo-dev`。
+Linux 编译需提前安装：`protobuf-compiler pkg-config libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libwayland-dev libdbus-1-dev libxdo-dev`。
 
 ---
 
-## 常用启动参数
+## 命令行参数
 
-- `mi-hyperconnect`：启动/连接后台服务并打开浅色向导与功能设置窗口
-- `mi-hyperconnect --daemon`：纯后台单实例守护模式（含托盘、双击唤起、高 DPI 圆角悬浮窗）
-- `mi-hyperconnect --settings`：直接唤起设置中心（关闭即释放全部 GUI 内存）
-- `mi-hyperconnect --send-ui [文件或文件夹...]`：打开浅色「发送文件」窗口（支持拖拽、多选合并与多设备选择）
-- `mi-hyperconnect --status`：打印配置、账号与局域网发现设备
-- `mi-hyperconnect --send <文件...>`：直发文件到局域网首个小米设备（无界面 CLI）
-- `mi-hyperconnect --preview-step 1|2|3|4|5|6`：示例数据预览全部 6 个界面（含诊断弹窗、完整/右键紧凑发送窗口）
+| 命令 | 说明 |
+| :--- | :--- |
+| `mi-hyperconnect` | 启动/连接后台服务并打开功能设置窗口 |
+| `mi-hyperconnect --daemon` | 纯后台单实例守护模式（菜单栏托盘 + BLE/mDNS + 悬浮通知 + IPC） |
+| `mi-hyperconnect --settings` | 唤起设置中心（关闭即释放全部 GUI 内存） |
+| `mi-hyperconnect --send-ui [路径...]` | 打开发送文件窗口（可预填文件/文件夹） |
+| `mi-hyperconnect --drop-pocket` | 拖拽闪传浮窗模式（取消拖拽或发送完成自动关闭） |
+| `mi-hyperconnect --mirror <IP:PORT>` | 打开指定已连接手机的无线投屏窗口（macOS） |
+| `mi-hyperconnect --mcp` | 以 stdio 模式启动内置 MCP Server（macOS，仅输出 JSON-RPC） |
+| `mi-hyperconnect --status` | 查看配置、账号及局域网已发现设备 |
+| `mi-hyperconnect --send <文件...>` | 无界面 CLI 直发文件到首个局域网设备 |
 
 ---
 
-## 一键卸载与还原
+## 平台功能矩阵
 
-1. 打开设置中心（双击或右键托盘图标，依设置而定）→ 点击底部 **「退出程序」**，或双击包内 **`一键卸载还原.bat`**（自动结束进程并清理 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\MiHyperConnectLite` 自启项、经典右键菜单与「发送到」快捷方式）。
-2. 如曾运行 `配置防火墙放行(可选).bat`，可在管理员 PowerShell 运行 `scripts\config-firewall.ps1 -Remove` 移除规则。
-3. 如需彻底删除本地凭证、配置与日志，手动删除以下目录即可：
-   - `%LOCALAPPDATA%\aurum807\mi-hyperconnect-lite`
-   - `%APPDATA%\aurum807\mi-hyperconnect-lite`
+| 功能 | macOS (Apple Silicon) | Windows 10/11 x64 | Linux x86_64 |
+| :--- | :---: | :---: | :---: |
+| 局域网 mDNS 发现 / 多设备同时在线 | ✅ | ✅ | ✅ |
+| 局域网双向互传 / 剪贴板（文字 + 图片） | ✅ | ✅ | ✅ |
+| CoreBluetooth 跨网蓝牙发现 & 文字剪贴板 | ✅ | — | — |
+| 个人热点主机自动发现（兼容 VPN/TUN） | ✅ | ✅ | ✅ |
+| 无线投屏与键鼠控屏（CAST + WFD） | ✅ | — | — |
+| 内置 AI MCP Server（`--mcp`） | ✅ | — | — |
+| 全局拖拽弹出闪传浮窗（Drop Pocket） | ✅ | —（右键/发送窗口） | — |
+| 剪贴板 / 传输通知 | ✅（原生毛玻璃 HUD） | ✅（Win32 圆角悬浮窗） | —（日志） |
+| 开机自启 | ✅（`LaunchAgent`） | ✅（`HKCU Run`） | ✅（XDG `.desktop`） |
+
+---
+
+## 架构概览
+
+| Crate | 职责 |
+| :--- | :--- |
+| `crates/proto` (`mi-proto`) | `prost` 0.14 编译的 Lyra / Auth / Mirror / MiExpress 线协议与 `AES-256-GCM` 帧加密 |
+| `crates/core` (`mi-core`) | `MdnsWatcher`、macOS CoreBluetooth BLE 发现与 GATT 链路、KCP/LAN 传输（内置 `skywind3000/kcp`）、P-256 ECDH/ECDSA 双向证书认证、MiShare 双向传输、Universal Clipboard、无线投屏（CAST + WFD RTSP/RTP） |
+| `crates/app` (`mi-hyperconnect`) | `--daemon` 守护进程、双向 HMAC 鉴权 loopback IPC、macOS 菜单栏与毛玻璃 HUD、`egui` 浅色界面、投屏窗口与无窗口解码器、内置 `--mcp` stdio 服务端 |
 
 ---
 
 ## 常见问题排查
 
-- **传输失败时如何快速定位？** 双击或右键托盘打开 **「功能与设置」** → 点击底部 **「解析日志」** → 查看自动诊断结果，点击 **「复制反馈报告」** 复核无敏感信息后粘贴至 GitHub Issue 或发送至 `lizijin542@gmail.com`。
-- **平板/手机 → 电脑发文件失败并提示 `36018`**：`v2.2.1+` 已通过 `WifiCapabilities` + 原生 Windows `wlanapi.dll` P2P 接入彻底修复（HyperOS CN 要求电脑具备 P2P GC 能力，手机开启临时 5 GHz SoftAP 后自动接入接收并在传完恢复原 Wi-Fi）。请确保电脑 **Wi-Fi 无线开关保持开启**（无需断开有线网），且已停用/卸载原版 `micont_service` / `MiPcContinuityService`。
-- **连接超时 / 无法发现设备**：确认电脑与手机/平板同一局域网、无 AP 隔离、电脑网络为「专用网络」；`v2.2.x` 已在 Windows 上通过 `IP_UNICAST_IF` 自动绕过代理/TUN 走物理网卡直连，如路由器或软件防火墙仍拦截组播，可在 Clash/Mihomo 等代理中同时开启 **绕过局域网（`192.168.0.0/16`）**。
-- **Windows SmartScreen 提示「已保护你的电脑」**：个人开源项目暂未购买商业代码签名证书，核对 `SHA256SUMS.txt` 后右键解除锁定或点击「更多信息 → 仍要运行」即可。
-- **诊断日志位置**：`%LOCALAPPDATA%\aurum807\mi-hyperconnect-lite\data\logs\` 下按进程角色分别写入 `daemon.log`、`ui.log` 与 `cli.log`（单个文件超过 5 MB 自动轮转至 `.log.1`，避免多进程竞争同一句柄）。
+- **只通过蓝牙连接时为什么不能投屏或发文件？**
+  蓝牙 BLE 带宽仅几十 KB/s，只承载跨网文字剪贴板与设备发现。投屏（高清视频流）和高速文件传输需要手机与 Mac 连接**同一 Wi-Fi** 或让 Mac 连接**手机个人热点**。
+- **开了 Clash / VPN（`utun*`）后搜不到设备？**
+  已内置过滤 `utun*` 虚拟网卡并在 `route` 被接管时自动回退解析 `netstat` 物理网关；若路由器开启了 AP 隔离，可直接在 Clash 中确保局域网段（`192.168.0.0/16`）直连，或通过蓝牙先建立会话。
+- **投屏或 MCP 截图提示解码失败？**
+  请确认已通过 Homebrew 安装 `ffmpeg`（`brew install ffmpeg`）。
+- **日志位置（macOS）**：
+  `~/Library/Application Support/io.aurum807.mi-hyperconnect-lite/logs/daemon.log`（单个文件超过 5 MB 自动轮转）。
 
 ---
 
-## 免责声明
+## 隐私、安全与免责声明
 
-- 本项目为个人开源、非商业的独立实现，与小米科技有限责任公司无任何隶属或授权关系。
-- 「小米」「小米互联」等相关商标与版权归小米科技有限责任公司所有。
-- 本项目不包含任何小米官方专有二进制文件、DLL 或商标 Logo；作者不运营任何后端服务器，绝不向作者或第三方收集/上传文件、剪贴板或账号凭据，程序仅与同局域网/直连设备及小米官方登录/资料接口通信。
+- **端到端认证与加密**：仅连接同一小米账号下的设备，通过小米设备证书双向校验 + P-256 ECDH + AES-GCM 端到端加密；本机账号凭据与私钥保存在受限权限目录（macOS/Linux `0700`/`0600` + `O_NOFOLLOW`，Windows DPAPI + 受保护 DACL）。
+- **无第三方服务器**：不包含任何小米官方闭源二进制、DLL 或商标 Logo；不向作者或第三方收集/上传任何文件、截图、剪贴板或账号数据。
+- **非官方声明**：本项目为个人开源、非商业的独立兼容实现，与小米科技有限责任公司无任何隶属或授权关系。
 
 ## License
 
