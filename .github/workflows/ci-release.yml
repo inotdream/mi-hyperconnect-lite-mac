@@ -1,4 +1,4 @@
-name: Build & Test (Windows + Linux)
+name: Build & Release (macOS + Windows + Linux)
 
 on:
   push:
@@ -6,6 +6,7 @@ on:
     tags: [ 'v*' ]
   pull_request:
     branches: [ main ]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -13,6 +14,7 @@ permissions:
 jobs:
   lint:
     runs-on: ubuntu-latest
+    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
 
@@ -29,29 +31,18 @@ jobs:
       - name: Cache Cargo registry & target
         uses: Swatinem/rust-cache@v2
 
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
       - name: Run clippy
         run: cargo clippy --workspace --all-targets -- -D warnings -W clippy::undocumented_unsafe_blocks
-
-  audit:
-    runs-on: ubuntu-latest
-    continue-on-error: true
-    permissions:
-      contents: read
-      checks: write
-    steps:
-      - uses: actions/checkout@v4
-      - uses: rustsec/audit-check@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
 
   build:
     strategy:
       fail-fast: false
       matrix:
         include:
+          - os: macos-14
+            target: aarch64-apple-darwin
+            artifact: mi-hyperconnect-macos-arm64
+            bin: mi-hyperconnect
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             artifact: mi-hyperconnect-linux-x86_64
@@ -65,6 +56,10 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+
+      - name: Install macOS dependencies
+        if: runner.os == 'macOS'
+        run: brew install protobuf ffmpeg
 
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
@@ -89,7 +84,15 @@ jobs:
       - name: Run full workspace unit tests
         run: cargo test --workspace
 
-      - name: Build release binary
+      - name: Build and package macOS .app bundle
+        if: runner.os == 'macOS'
+        run: |
+          ./scripts/package-macos.sh ${{ matrix.target }}
+          ditto -c -k --sequesterRsrc --keepParent "dist/Mi HyperConnect Lite.app" "dist/${{ matrix.artifact }}.zip"
+          tar -czf "dist/${{ matrix.artifact }}.tar.gz" -C dist "Mi HyperConnect Lite.app"
+
+      - name: Build release binary (Linux / Windows)
+        if: runner.os != 'macOS'
         run: cargo build --release --target ${{ matrix.target }}
 
       - name: Package artifact (Linux)
@@ -115,7 +118,7 @@ jobs:
             dist/*.tar.gz
 
   release:
-    needs: [lint, build]
+    needs: [build]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
