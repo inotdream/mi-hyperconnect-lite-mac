@@ -34,7 +34,7 @@ impl Demux {
 
     pub(super) fn feed(&mut self, payload: &[u8], size: (u32, u32)) -> Option<VideoChunk> {
         let mut data = Vec::new();
-        for ts in payload.chunks_exact(188) {
+        for ts in payload.as_chunks::<188>().0 {
             if ts[0] != 0x47 || ts[1] & 0x80 != 0 || ts[3] & 0xd0 != 0x10 {
                 continue;
             }

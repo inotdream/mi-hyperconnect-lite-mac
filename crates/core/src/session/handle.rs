@@ -231,6 +231,7 @@ impl Session {
         &self.inner.account
     }
 
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn peer_lan_port(&self) -> Option<u16> {
         *crate::common::lock_or_recover(&self.inner.peer_lan_port, "session.peer_lan_port")
     }
