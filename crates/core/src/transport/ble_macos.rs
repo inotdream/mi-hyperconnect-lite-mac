@@ -21,7 +21,7 @@ mod imp {
         Central, CharPropFlags, Characteristic, Manager as _, Peripheral as _, ScanFilter,
         WriteType,
     };
-    use btleplug::platform::{Manager, Peripheral};
+    use btleplug::platform::{Adapter, Manager, Peripheral};
     use futures::StreamExt;
     use sha2::{Digest, Sha256};
     use std::{
@@ -227,10 +227,19 @@ mod imp {
         last_received: Mutex<Instant>,
         closed: Arc<AtomicBool>,
         peripheral: Peripheral,
+        // Keep CoreBluetooth manager & adapter alive for the entire BLE link lifetime;
+        // dropping them terminates btleplug's macOS event loop immediately.
+        _central: Adapter,
+        _manager: Manager,
     }
 
     impl MacBleLink {
-        async fn connect(peripheral: Peripheral, label: &str) -> Result<Self> {
+        async fn connect(
+            manager: Manager,
+            central: Adapter,
+            peripheral: Peripheral,
+            label: &str,
+        ) -> Result<Self> {
             if !peripheral.is_connected().await.unwrap_or(false) {
                 tokio::time::timeout(Duration::from_secs(6), peripheral.connect())
                     .await
@@ -342,6 +351,8 @@ mod imp {
                 last_received: Mutex::new(Instant::now()),
                 closed,
                 peripheral,
+                _central: central,
+                _manager: manager,
             })
         }
     }
@@ -537,7 +548,14 @@ mod imp {
 
         for (peripheral, name, device_type, _same) in candidates.into_iter().take(3) {
             tracing::info!("[ble-macos] probing candidate {name:?} over BLE GATT for hotspot port");
-            let ble_link = match MacBleLink::connect(peripheral.clone(), &name).await {
+            let ble_link = match MacBleLink::connect(
+                manager.clone(),
+                central.clone(),
+                peripheral.clone(),
+                &name,
+            )
+            .await
+            {
                 Ok(link) => link,
                 Err(err) => {
                     tracing::debug!("[ble-macos] BLE connect to {name:?} failed: {err:#}");
