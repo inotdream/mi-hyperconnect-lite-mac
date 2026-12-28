@@ -94,11 +94,104 @@ impl Session {
         }
     }
 
+    /// Opens an authenticated Lyra session over BLE GATT to `device`.
+    pub async fn connect_ble(
+        account: &Account,
+        device: &crate::ble::BleDevice,
+        options: ConnectOptions,
+    ) -> Result<Self> {
+        let timeout = options.timeout;
+        let channel = crate::transport::ble::connect_gatt(device.bt_address, timeout)
+            .await
+            .with_context(|| format!("connect BLE GATT to {} ({})", device.name, device.address))?;
+        let link = crate::transport::ble::BleLink::new(device.address.clone(), channel);
+        let endpoint = DeviceEndpoint {
+            local_ip: Ipv4Addr::UNSPECIFIED,
+            ip: Ipv4Addr::UNSPECIFIED,
+            port: 0,
+            name: device.name.clone(),
+            device_type: u32::from(device.advertisement.device_type),
+            instance: format!("ble:{}", device.address),
+        };
+        let (session, waiting) = Self::start_link(account, &endpoint, options, Box::new(link))?;
+        match tokio::time::timeout(timeout, waiting).await {
+            Ok(Ok(Ok(()))) => Ok(session),
+            Ok(Ok(Err(err))) => {
+                let _ = session.close().await;
+                Err(err)
+            }
+            Ok(Err(_)) => {
+                let _ = session.close().await;
+                anyhow::bail!("BLE connection ended before Networking came online")
+            }
+            Err(_) => {
+                let _ = session.close().await;
+                anyhow::bail!("BLE connection timed out waiting for Networking response");
+            }
+        }
+    }
+
+    /// Accepts an inbound authenticated Lyra session over an already-open BLE GATT server channel.
+    pub fn accept_ble(
+        account: &Account,
+        peer_address: String,
+        peer_name: String,
+        channel: crate::transport::ble::BleChannel,
+        options: ConnectOptions,
+    ) -> Result<(Self, oneshot::Receiver<Result<()>>)> {
+        let link = crate::transport::ble::BleLink::new(peer_address.clone(), channel);
+        let endpoint = DeviceEndpoint {
+            local_ip: Ipv4Addr::UNSPECIFIED,
+            ip: Ipv4Addr::UNSPECIFIED,
+            port: 0,
+            name: peer_name,
+            device_type: 1,
+            instance: format!("ble-in:{peer_address}"),
+        };
+        Self::start_link_with_role(account, &endpoint, options, Box::new(link), true)
+    }
+
+    /// Accepts an inbound authenticated Lyra session over an already-accepted LAN KCP link
+    /// (used for experimental LAN PC-to-PC transfers).
+    pub fn accept_lan(
+        account: &Account,
+        local_ip: Ipv4Addr,
+        peer_addr: std::net::SocketAddr,
+        peer_name: String,
+        peer_device_type: u32,
+        link: crate::transport::lan::LanLink,
+        options: ConnectOptions,
+    ) -> Result<(Self, oneshot::Receiver<Result<()>>)> {
+        let peer_ip = match peer_addr.ip() {
+            std::net::IpAddr::V4(v4) => v4,
+            std::net::IpAddr::V6(_) => anyhow::bail!("LAN session accept requires IPv4 peer"),
+        };
+        let endpoint = DeviceEndpoint {
+            local_ip,
+            ip: peer_ip,
+            port: peer_addr.port(),
+            name: peer_name,
+            device_type: peer_device_type,
+            instance: format!("lan-in:{peer_ip}"),
+        };
+        Self::start_link_with_role(account, &endpoint, options, Box::new(link), true)
+    }
+
     pub(crate) fn start_link(
         account: &Account,
         endpoint: &DeviceEndpoint,
         options: ConnectOptions,
         link: Box<dyn Link>,
+    ) -> Result<(Self, oneshot::Receiver<Result<()>>)> {
+        Self::start_link_with_role(account, endpoint, options, link, false)
+    }
+
+    fn start_link_with_role(
+        account: &Account,
+        endpoint: &DeviceEndpoint,
+        options: ConnectOptions,
+        link: Box<dyn Link>,
+        inbound: bool,
     ) -> Result<(Self, oneshot::Receiver<Result<()>>)> {
         let (commands, receiver) = mpsc::channel(64);
         let (events, _) = broadcast::channel(256);
@@ -144,7 +237,8 @@ impl Session {
             .lifecycle()
             .transition(crate::session::SessionState::Linking { kind });
         let (ready, waiting) = oneshot::channel();
-        let actor = PhysicalActor::new(session.clone(), link, receiver, ready)?;
+        let mut actor = PhysicalActor::new(session.clone(), link, receiver, ready)?;
+        actor.set_inbound(inbound);
         let task_session = session.clone();
         let handle = tokio::spawn(async move {
             if let Err(error) = actor.run().await {

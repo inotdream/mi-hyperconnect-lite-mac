@@ -6,6 +6,7 @@
 mod autostart;
 mod daemon;
 mod diagnostics;
+mod firewall;
 mod icon;
 mod ipc;
 #[cfg(target_os = "macos")]
@@ -66,6 +67,10 @@ struct Cli {
     #[arg(long)]
     status: bool,
 
+    /// Scan nearby Xiaomi Lyra BLE devices for SECS seconds (non-LAN discovery test).
+    #[arg(long)]
+    ble_scan: Option<u64>,
+
     /// Send one or more files directly to the first discovered Xiaomi device (headless CLI).
     #[arg(long, num_args = 1..)]
     send: Vec<PathBuf>,
@@ -78,9 +83,21 @@ struct Cli {
     #[arg(long)]
     update_payload: Option<PathBuf>,
 
+    /// Print detailed version including short Git commit SHA.
+    #[arg(long)]
+    version_verbose: bool,
+
     /// Open directly on step 1..7 with synthetic demo preview data (6 = right-click Send UI, 7 = update window).
     #[arg(long)]
     preview_step: Option<u8>,
+
+    /// Internal elevated helper: write local-subnet Windows Firewall inbound rules via COM API and exit.
+    #[arg(long, hide = true)]
+    configure_firewall: bool,
+
+    /// Internal elevated helper: pre-created UTF-8 file path to record COM failure details.
+    #[arg(long, hide = true)]
+    configure_firewall_err: Option<std::path::PathBuf>,
 }
 
 fn main() -> Result<()> {
@@ -111,15 +128,39 @@ fn main() -> Result<()> {
             ipc::request_mirror(peer)
         };
     }
+    if cli.configure_firewall {
+        match firewall::apply_firewall_rules_elevated() {
+            Ok(()) => std::process::exit(0),
+            Err(err) => {
+                if let Some(ref path) = cli.configure_firewall_err {
+                    firewall::write_elevated_error_file(path, &err);
+                }
+                eprintln!("{err}");
+                std::process::exit(1);
+            }
+        }
+    }
     // Attach parent console ONLY for CLI commands in Windows Release builds (fixes AUDIT 3.3).
-    let is_cli = cli.status || !cli.send.is_empty();
+    let is_cli =
+        cli.status || cli.ble_scan.is_some() || !cli.send.is_empty() || cli.version_verbose;
     if is_cli {
         win32_window::attach_parent_console();
     }
+    if cli.version_verbose {
+        let sha = option_env!("MI_HC_BUILD_SHA").unwrap_or("unknown");
+        println!("mi-hyperconnect {} ({sha})", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    // Use distinct log files per GUI window mode so concurrent Settings,
+    // SendFiles, and Update windows never contend on `ui.log` rotation (M-22).
     let log_role = if is_cli {
         "cli"
     } else if cli.daemon {
         "daemon"
+    } else if cli.send_ui.is_some() {
+        "ui-send"
+    } else if cli.update_ui {
+        "ui-update"
     } else {
         "ui"
     };
@@ -129,8 +170,86 @@ fn main() -> Result<()> {
         AppConfig::load()
     } else {
         mi_core::common::logging::init_logging_for(log_role, "info");
-        AppConfig::default()
+        AppConfig {
+            device_name: "我的Windows电脑".into(),
+            receive_dir: if cfg!(windows) {
+                PathBuf::from(r"C:\Users\Demo\Downloads\MiHyperConnect")
+            } else {
+                PathBuf::from("/home/demo/Downloads/MiHyperConnect")
+            },
+            ..AppConfig::default()
+        }
     };
+
+    if let Some(secs) = cli.ble_scan {
+        let rt = tokio::runtime::Runtime::new()?;
+        rt.block_on(async move {
+            let store = AccountStore::default_store();
+            let uid = store
+                .active_record()
+                .ok()
+                .flatten()
+                .map(|a| a.user_id)
+                .unwrap_or_default();
+            let dur = Duration::from_secs(secs.clamp(2, 60));
+            println!(
+                "Scanning nearby Xiaomi Lyra BLE devices for {}s (account filter={})...",
+                dur.as_secs(),
+                if uid.is_empty() { "none" } else { "active" }
+            );
+            let (watcher, mut rx) = mi_core::ble::BleWatcher::start(&uid)?;
+            let mut seen = std::collections::BTreeMap::<String, mi_core::ble::BleDevice>::new();
+            let deadline = tokio::time::Instant::now() + dur;
+            let mut diag_tick = tokio::time::interval(Duration::from_secs(2));
+            diag_tick.tick().await;
+            let mut cycled = false;
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep_until(deadline) => break,
+                    _ = diag_tick.tick() => {
+                        let st = watcher.stats();
+                        println!(
+                            "  [tick] status={:?} ext={} stopped={} raw_ads={} lyra_ads={} restarts={}",
+                            st.status_code, st.allow_extended, st.stopped, st.raw_ads, st.lyra_ads, st.restarts
+                        );
+                        if !cycled && st.raw_ads == 0 {
+                            cycled = true;
+                            println!("  [tick] raw_ads=0, cycling watcher with ext toggle...");
+                            if let Err(err) = watcher.restart(true) {
+                                println!("  [tick] restart error: {err:#}");
+                            }
+                        }
+                    }
+                    ev = rx.recv() => match ev {
+                        Some(mi_core::ble::BleEvent::Upsert(dev)) => {
+                            let is_new = !seen.contains_key(&dev.address);
+                            if is_new {
+                                println!(
+                                    "  + {} ({}) uuid=0x{:04X} type={} rssi={:?} same_account={:?}",
+                                    dev.name,
+                                    dev.address,
+                                    dev.service_uuid,
+                                    dev.advertisement.device_type,
+                                    dev.rssi,
+                                    dev.advertisement.same_account
+                                );
+                            }
+                            seen.insert(dev.address.clone(), dev);
+                        }
+                        Some(mi_core::ble::BleEvent::Removed { .. }) => {}
+                        None => break,
+                    }
+                }
+            }
+            let st = watcher.stats();
+            println!(
+                "BLE summary: status={:?} ext={} raw_ads={} lyra_ads={} restarts={} found={}",
+                st.status_code, st.allow_extended, st.raw_ads, st.lyra_ads, st.restarts, seen.len()
+            );
+            Ok::<(), anyhow::Error>(())
+        })?;
+        return Ok(());
+    }
 
     if cli.status {
         let rt = tokio::runtime::Runtime::new()?;
@@ -197,11 +316,6 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    // Keep Explorer classic context menu + SendTo shortcut synced to the current exe path.
-    if cli.preview_step.is_none() {
-        shell_menu::ensure_registered(config.show_shell_menu);
-    }
-
     if cli.daemon {
         run_daemon_host(config);
         return Ok(());
@@ -264,6 +378,9 @@ fn main() -> Result<()> {
 
     // Normal launch / --settings: single settings window instance.
     if cli.preview_step.is_none() {
+        // If an older version's daemon/tray is still running, shut it down and clean up its exe
+        // before acquiring the settings lock so the newly launched binary fully takes over.
+        let _ = ipc::takeover_older_daemon_if_needed();
         let Some(_settings_guard) = single_instance::acquire_settings() else {
             let _ = win32_window::focus_existing_window_by_title("小米互联轻量版");
             let _ = ipc::ping_existing_show();
@@ -287,7 +404,7 @@ fn main() -> Result<()> {
             Some(1) => Screen::Login,
             Some(2) | Some(4) | Some(7) => Screen::Settings,
             Some(3) => Screen::Launch,
-            Some(5) | Some(6) => Screen::SendFiles,
+            Some(5) | Some(6) | Some(8) => Screen::SendFiles,
             _ => Screen::Settings,
         };
         let dummy = single_instance::acquire_settings();
@@ -325,16 +442,18 @@ fn open_gui(
     } else {
         "小米互联轻量版"
     };
-    let win_w = if cfg!(target_os = "macos") && initial_screen == Screen::SendFiles {
+    let native_titlebar = ui::should_use_native_titlebar(&config);
+    let desired_w = if cfg!(target_os = "macos") && initial_screen == Screen::SendFiles {
         ui::SEND_WIN_W
     } else {
         ui::WIN_W
     };
-    let win_h = ui::clamped_window_height(match initial_screen {
+    let desired_h = match initial_screen {
         Screen::SendFiles if cfg!(target_os = "macos") => ui::SEND_POCKET_H,
         Screen::SendFiles => send_mode.window_height(),
         other => other.window_height(),
-    });
+    };
+    let [win_w, win_h] = ui::clamped_window_size([desired_w, desired_h], native_titlebar);
     let saved_pos = if initial_screen == Screen::SendFiles {
         if cfg!(target_os = "macos") {
             None
@@ -357,7 +476,7 @@ fn open_gui(
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([win_w, win_h])
         .with_resizable(false)
-        .with_decorations(false)
+        .with_decorations(native_titlebar)
         .with_drag_and_drop(true)
         .with_icon(egui::IconData {
             rgba,
@@ -367,6 +486,11 @@ fn open_gui(
         .with_title(title);
     if initial_screen == Screen::SendFiles {
         viewport = viewport.with_window_level(egui::WindowLevel::AlwaysOnTop);
+    }
+    if !native_titlebar {
+        // Transparent borderless viewport avoids winit 0.30's Win10 WM_NCCALCSIZE
+        // rendering/cursor offset on affected GPU drivers (#5).
+        viewport = viewport.with_transparent(true);
     }
     if let Some([x, y]) = valid_pos {
         viewport = viewport.with_position([x, y]);
@@ -401,19 +525,22 @@ fn open_update_gui(
 ) -> Result<()> {
     let title = "发现新版本 · 小米互联轻量版";
     let (rgba, iw, ih) = icon::build_brand_rgba(64);
-    let viewport = egui::ViewportBuilder::default()
-        .with_inner_size([
-            ui::UPDATE_WIN_W,
-            ui::clamped_window_height(ui::UPDATE_WIN_H),
-        ])
+    let native_titlebar = ui::should_use_native_titlebar(&config);
+    let [win_w, win_h] =
+        ui::clamped_window_size([ui::UPDATE_WIN_W, ui::UPDATE_WIN_H], native_titlebar);
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([win_w, win_h])
         .with_resizable(false)
-        .with_decorations(false)
+        .with_decorations(native_titlebar)
         .with_icon(egui::IconData {
             rgba,
             width: iw,
             height: ih,
         })
         .with_title(title);
+    if !native_titlebar {
+        viewport = viewport.with_transparent(true);
+    }
     let options = eframe::NativeOptions {
         viewport,
         ..Default::default()
@@ -437,10 +564,14 @@ fn open_update_gui(
 /// True lightweight background host (~22 MB RAM):
 /// single-instance mutex + multi-device Tokio daemon + IPC server + Win32 tray + crisp rounded popups.
 fn run_daemon_host(config: AppConfig) {
+    let _ = ipc::takeover_older_daemon_if_needed();
     let Some(_daemon_guard) = single_instance::acquire_daemon() else {
         tracing::info!("daemon already running; exiting duplicate instance");
         return;
     };
+    // Only the winning primary daemon instance updates shell menu entries (M-24);
+    // `reconcile_autostart` already runs inside `spawn_daemon_with_sink`.
+    shell_menu::ensure_registered(config.show_shell_menu);
 
     let initial_show_tray = config.show_tray_icon;
     let initial_tray_mode = config.tray_open_mode;

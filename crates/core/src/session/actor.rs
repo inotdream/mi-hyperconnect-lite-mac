@@ -38,6 +38,7 @@ pub(super) const UPGRADE_CLIENT_DEADLINE: Duration = Duration::from_secs(30);
 /// within `UPGRADE_CLIENT_DEADLINE`.
 pub(super) const UPGRADE_LAN_FALLBACK_DEADLINE: Duration = Duration::from_secs(24);
 const ACCEPTED_CHANNEL_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const FALLBACK_GRACE_DURATION: Duration = Duration::from_secs(10);
 const ACTOR_TICK_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Wrapper signaling a fatal pre-auth `NETWORKING` handshake failure (such as
@@ -153,6 +154,7 @@ struct LogicalConnection {
     upgrade: UpgradeState,
     quick_request: Option<Vec<u8>>,
     quick_peer_port: Option<Vec<u8>>,
+    service_request_sent: bool,
     service_responded: bool,
     sdk_port: Option<u16>,
     timeout_ms: u64,
@@ -175,6 +177,7 @@ struct LogicalConnection {
     channel_generation: Option<u64>,
     channel_ready: bool,
     closing: bool,
+    closing_since: Option<Instant>,
 }
 
 pub(super) struct LogicalConnectionInit {
@@ -199,6 +202,7 @@ impl LogicalConnection {
             upgrade: UpgradeState::None,
             quick_request: init.quick_request,
             quick_peer_port: None,
+            service_request_sent: false,
             service_responded: false,
             sdk_port: None,
             timeout_ms: init.timeout_ms,
@@ -224,6 +228,7 @@ impl LogicalConnection {
             channel_generation: None,
             channel_ready: false,
             closing: false,
+            closing_since: None,
         }
     }
 }
@@ -250,6 +255,7 @@ pub(super) struct PhysicalActor {
     upgrade: Option<PendingPhysical>,
     commands: mpsc::Receiver<Command>,
     connections: BTreeMap<u32, LogicalConnection>,
+    inbound: bool,
     physical_ready: bool,
     ready: Option<oneshot::Sender<Result<()>>>,
     own_device: crate::protocol::messages::device::NetworkDevice,
@@ -268,6 +274,8 @@ pub(super) struct PhysicalActor {
     closing: Option<(Instant, oneshot::Sender<Result<()>>, bool)>,
     error_tracker: LinkErrorTracker,
     next_channel_generation: u64,
+    next_auth_exchange_id: u64,
+    fallback_grace_until: Option<Instant>,
     heartbeat_queue_failures: [u64; 2],
     last_mesh_clamp_count: u64,
 }
@@ -294,6 +302,7 @@ impl PhysicalActor {
             upgrade: None,
             commands,
             connections: BTreeMap::new(),
+            inbound: false,
             physical_ready: false,
             ready: Some(ready),
             own_device,
@@ -312,10 +321,16 @@ impl PhysicalActor {
             closing: None,
             error_tracker: LinkErrorTracker::default(),
             next_channel_generation: 1,
+            next_auth_exchange_id: 1,
+            fallback_grace_until: None,
             heartbeat_queue_failures: [0, 0],
             last_mesh_clamp_count: crate::protocol::wire::mesh_clamp_count(),
         })
     }
+    pub(super) fn set_inbound(&mut self, inbound: bool) {
+        self.inbound = inbound;
+    }
+
     pub(super) fn route_for(&self, physical: u8) -> (Ipv4Addr, Ipv4Addr) {
         if physical == 1
             && let Some(route) = self.secondary_route
@@ -352,6 +367,16 @@ impl PhysicalActor {
 }
 
 impl PhysicalActor {
+    pub(super) fn next_auth_exchange_kind(&mut self) -> u64 {
+        let id = self.next_auth_exchange_id;
+        self.next_auth_exchange_id = self.next_auth_exchange_id.wrapping_add(1).max(1);
+        id
+    }
+
+    pub(super) fn grant_fallback_grace(&mut self) {
+        self.fallback_grace_until = Some(Instant::now() + FALLBACK_GRACE_DURATION);
+    }
+
     fn link_is_authenticated(&self, physical_id: u8) -> bool {
         self.connections
             .values()
@@ -372,18 +397,22 @@ impl PhysicalActor {
     }
 
     pub(super) async fn run(mut self) -> Result<()> {
-        self.phase("Physical device handshake");
-        self.transport.queue(
-            &physical_sync(
-                self.session.account(),
-                &self.session.inner.options.device_name,
-                self.session.account().device_type,
-                self.transport.medium(),
-                self.session.inner.options.wifi_capabilities.as_ref(),
-            )
-            .try_encode()?,
-        )?;
-        self.flush().await?;
+        if self.inbound {
+            self.phase("awaiting inbound Physical device handshake");
+        } else {
+            self.phase("Physical device handshake");
+            self.transport.queue(
+                &physical_sync(
+                    self.session.account(),
+                    &self.session.inner.options.device_name,
+                    self.session.account().device_type,
+                    self.transport.medium(),
+                    self.session.inner.options.wifi_capabilities.as_ref(),
+                )
+                .try_encode()?,
+            )?;
+            self.flush().await?;
+        }
         let mut last_heartbeat = Instant::now();
         // Persistent interval so continuous frame traffic can never starve
         // heartbeat, reap, closing, idle, or upgrade deadlines (DA-1).
@@ -417,7 +446,31 @@ impl PhysicalActor {
                         if let Some(last) = self.transport.last_received()
                             && last.elapsed() >= self.session.inner.options.idle_timeout
                         {
-                            if self.secondary_ready && self.physical_active(1) {
+                            let pending_upgrade = self.upgrade.is_some()
+                                || self
+                                    .connections
+                                    .values()
+                                    .any(|c| matches!(c.upgrade, UpgradeState::Client { .. }))
+                                || self
+                                    .fallback_grace_until
+                                    .is_some_and(|until| Instant::now() < until);
+                            if pending_upgrade {
+                                // Grace period while a P2P join or attach is actively in flight
+                                // (bounded by `UpgradeState::Client` / `upgrade.deadline`).
+                                let over_ms = last
+                                    .elapsed()
+                                    .saturating_sub(self.session.inner.options.idle_timeout)
+                                    .as_millis();
+                                if over_ms % 5000 < 60 {
+                                    tracing::debug!(
+                                        target: "session",
+                                        "[session] session={} deferring primary {} idle timeout while P2P upgrade is pending (over={}ms)",
+                                        self.session.log_id(),
+                                        self.transport.kind(),
+                                        over_ms
+                                    );
+                                }
+                            } else if self.secondary_ready && self.physical_active(1) {
                                 tracing::warn!(
                                     target: "session",
                                     "[session] session={} primary {} link timed out while secondary is active; retiring primary",
@@ -426,8 +479,9 @@ impl PhysicalActor {
                                 );
                                 self.retire_primary().await?;
                                 continue;
+                            } else {
+                                anyhow::bail!("Physical link timed out: peer offline");
                             }
-                            anyhow::bail!("Physical link timed out: peer offline");
                         }
                         if let Some(upgrade) = &self.upgrade
                             && (Instant::now() >= upgrade.deadline || upgrade.reply.is_closed())
@@ -730,14 +784,27 @@ impl PhysicalActor {
             .connections
             .iter()
             .filter_map(|(&full, c)| {
-                let is_unauth_inbound = !c.outgoing && !c.auth.complete();
-                if !is_unauth_inbound {
+                let is_stale_closing = c
+                    .closing_since
+                    .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(2));
+                if is_stale_closing {
+                    return Some(full);
+                }
+                // Evict BOTH expired inbound AND outgoing unauthenticated logicals
+                // so unresponsive peers can never exhaust the 1..127 slot table (M-01, M-02).
+                let is_unauth = !c.auth.complete();
+                if !is_unauth {
                     return None;
                 }
-                let ttl = if c.timeout_ms == 0 {
+                let base_ttl = if c.timeout_ms == 0 {
                     DEFAULT_UNAUTH_DEADLINE
                 } else {
                     Duration::from_millis(c.timeout_ms.clamp(5_000, 30_000))
+                };
+                let ttl = if c.outgoing {
+                    base_ttl + Duration::from_secs(2)
+                } else {
+                    base_ttl
                 };
                 (now.saturating_duration_since(c.created_at) >= ttl).then_some(full)
             })
@@ -776,8 +843,20 @@ impl PhysicalActor {
                 target: "session",
                 "[session] clearing timed-out UpgradeState::Client on full={full}"
             );
-            if let Some(c) = self.connections.get_mut(&full) {
-                c.upgrade = UpgradeState::None;
+            let had_upgrade = self
+                .connections
+                .get_mut(&full)
+                .map(|c| {
+                    let was = c.upgrade.is_client();
+                    c.upgrade = UpgradeState::None;
+                    was
+                })
+                .unwrap_or(false);
+            if had_upgrade
+                && self.transport.is_active()
+                && self.transport.kind() == crate::session::LinkKind::Lan
+            {
+                self.grant_fallback_grace();
             }
             self.fail_upgrade(full, "link upgrade negotiation timed out".into());
             self.fallback_quick_peer_port_to_lan(full).await;

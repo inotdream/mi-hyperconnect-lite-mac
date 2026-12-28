@@ -29,7 +29,7 @@
 </p>
 
 > [!IMPORTANT]
-> 本项目基于 MIT 开源项目 [Aurum807/mi-hyperconnect-lite](https://github.com/Aurum807/mi-hyperconnect-lite)（已同步至上游 `v2.4.1`）深度扩展 **macOS 原生适配、CoreBluetooth 蓝牙跨网发现、无线投屏与内置 MCP Server**；底层协议与 framing 参考 [ZeroFormStudio/HyperClix](https://github.com/ZeroFormStudio/HyperClix) 与 `skywind3000/kcp`（详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)）。
+> 本项目基于 MIT 开源项目 [Aurum807/mi-hyperconnect-lite](https://github.com/Aurum807/mi-hyperconnect-lite)（已同步至上游 `v2.5.1`）深度扩展 **macOS 原生适配、CoreBluetooth 蓝牙跨网发现、无线投屏与内置 MCP Server**；底层协议与 framing 参考 [ZeroFormStudio/HyperClix](https://github.com/ZeroFormStudio/HyperClix) 与 `skywind3000/kcp`（详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)）。
 
 ---
 

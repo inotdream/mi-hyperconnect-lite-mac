@@ -13,8 +13,10 @@ use std::{
 };
 use tokio::sync::{broadcast, oneshot};
 
-pub(super) const MAX_SDK_RAW_FRAME_BYTES: usize = u16::MAX as usize - 36;
-pub(super) const MAX_CHANNEL_PENDING_BYTES: usize = 1024 * 1024;
+// Match the inbound reassembly ceiling (8 MiB); `MediaActor` fragments outbound
+// payloads exceeding a single 64 KiB wire frame (H-04).
+pub(super) const MAX_SDK_RAW_FRAME_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const MAX_CHANNEL_PENDING_BYTES: usize = 16 * 1024 * 1024;
 pub(super) const CHANNEL_SEND_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn try_reserve_bytes(counter: &Arc<AtomicUsize>, len: usize) -> Result<PendingBytesGuard> {
@@ -162,6 +164,15 @@ impl Channel {
         }
         self.close_transport().await
     }
+    pub(super) async fn update_key(&self, key: zeroize::Zeroizing<Vec<u8>>) -> Result<()> {
+        ensure!(!self.is_closed(), "SDK channel is closed");
+        // Use a dedicated latest-value watch channel so MediaActor backpressure
+        // on `commands` can never block or deadlock the session actor.
+        self.inner
+            .key_tx
+            .send(Some(key))
+            .map_err(|_| anyhow::anyhow!("SDK media actor closed before key update"))
+    }
     pub(super) fn notify_closed(&self, reason: String) {
         self.inner.closed.store(true, Ordering::Release);
         let _ = self.inner.stop_tx.send_replace(true);
@@ -217,6 +228,7 @@ mod tests {
 
     fn test_channel(queue_cap: usize) -> (Channel, mpsc::Receiver<MediaCommand>) {
         let (commands, cmd_rx) = mpsc::channel(queue_cap);
+        let (key_tx, _key_rx) = tokio::sync::watch::channel(None);
         let (stop_tx, _stop_rx) = tokio::sync::watch::channel(false);
         let (control, _ctrl_rx) = mpsc::channel(4);
         let (events, initial) = broadcast::channel(8);
@@ -229,6 +241,7 @@ mod tests {
                 local_ip: Ipv4Addr::LOCALHOST,
                 peer_ip: Ipv4Addr::LOCALHOST,
                 commands,
+                key_tx,
                 stop_tx,
                 control,
                 events,
@@ -240,6 +253,48 @@ mod tests {
             lease: None,
         };
         (channel, cmd_rx)
+    }
+
+    #[tokio::test]
+    async fn update_key_succeeds_even_when_command_queue_is_full() {
+        let (commands, _cmd_rx) = mpsc::channel(1);
+        let (key_tx, mut key_rx) = tokio::sync::watch::channel(None);
+        let (stop_tx, _stop_rx) = tokio::sync::watch::channel(false);
+        let (control, _ctrl_rx) = mpsc::channel(4);
+        let (events, initial) = broadcast::channel(8);
+        let channel = Channel {
+            inner: Arc::new(ChannelInner {
+                id: 7,
+                generation: 1,
+                service: "test.service".into(),
+                link_kind: LinkKind::Lan,
+                local_ip: Ipv4Addr::LOCALHOST,
+                peer_ip: Ipv4Addr::LOCALHOST,
+                commands,
+                key_tx,
+                stop_tx,
+                control,
+                events,
+                initial: Mutex::new(Some(initial)),
+                closed: AtomicBool::new(false),
+                pending_bytes: Arc::new(AtomicUsize::new(0)),
+                last_activity: Mutex::new(Instant::now()),
+            }),
+            lease: None,
+        };
+        // Fill command queue to capacity (1) to simulate MediaActor backpressure.
+        channel.try_send(b"fill").unwrap();
+        let new_key = zeroize::Zeroizing::new(vec![42u8; 32]);
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            channel.update_key(new_key.clone()),
+        )
+        .await
+        .expect("update_key must not block on full command queue")
+        .unwrap();
+        assert!(key_rx.has_changed().unwrap());
+        let received = key_rx.borrow_and_update().clone().unwrap();
+        assert_eq!(received.as_slice(), new_key.as_slice());
     }
 
     #[tokio::test]
@@ -269,16 +324,11 @@ mod tests {
 
         // Pending byte cap rejects excess even when channel slots are free.
         let (ch_cap, mut rx_cap) = test_channel(32);
-        let chunk = vec![0xaa; MAX_SDK_RAW_FRAME_BYTES];
+        let chunk_len = 1024 * 1024;
+        let chunk = vec![0xaa; chunk_len];
         for _ in 0..16 {
             ch_cap.try_send_raw(&chunk).unwrap();
         }
-        assert_eq!(
-            ch_cap.inner.pending_bytes.load(Ordering::Acquire),
-            16 * MAX_SDK_RAW_FRAME_BYTES
-        );
-        assert!(ch_cap.try_send_raw(&[0xbb; 593]).is_err());
-        ch_cap.try_send_raw(&[0xbb; 592]).unwrap();
         assert_eq!(
             ch_cap.inner.pending_bytes.load(Ordering::Acquire),
             MAX_CHANNEL_PENDING_BYTES

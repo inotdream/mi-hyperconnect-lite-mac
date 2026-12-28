@@ -169,8 +169,17 @@ impl PhysicalActor {
             .get(&full)
             .is_some_and(|c| !c.outgoing && c.physical == 0 && self.transport.is_active());
         if keep_inbound_lan {
-            if let Some(connection) = self.connections.get_mut(&full) {
-                connection.upgrade = UpgradeState::None;
+            let had_upgrade = self
+                .connections
+                .get_mut(&full)
+                .map(|connection| {
+                    let was = connection.upgrade.is_client();
+                    connection.upgrade = UpgradeState::None;
+                    was
+                })
+                .unwrap_or(false);
+            if had_upgrade && self.transport.kind() == crate::session::LinkKind::Lan {
+                self.grant_fallback_grace();
             }
             self.fallback_quick_peer_port_to_lan(full).await;
             return Ok(());
@@ -183,10 +192,7 @@ impl PhysicalActor {
             connection.channel_ready = false;
             connection.sdk_port = None;
             if self.physical_active(connection.physical) {
-                return self.queue_on(
-                    connection.physical,
-                    &close_frame(connection.local, connection.remote, full),
-                );
+                return self.queue_on(connection.physical, &close_frame(&connection));
             }
         }
         Ok(())
@@ -417,13 +423,11 @@ impl PhysicalActor {
             };
             if !force && !connection.closing {
                 connection.closing = true;
+                connection.closing_since = Some(Instant::now());
                 if let Some(channel) = &connection.channel {
                     channel.notify_closed("channel closing".into());
                 }
-                (
-                    connection.physical,
-                    close_frame(connection.local, connection.remote, connection.full),
-                )
+                (connection.physical, close_frame(connection))
             } else {
                 let Some(mut connection) = self.connections.remove(&full) else {
                     return Ok(());
@@ -434,10 +438,7 @@ impl PhysicalActor {
                 connection.channel_generation = None;
                 connection.channel_ready = false;
                 connection.sdk_port = None;
-                (
-                    connection.physical,
-                    close_frame(connection.local, connection.remote, connection.full),
-                )
+                (connection.physical, close_frame(&connection))
             }
         };
         self.queue_on(physical, &packet)?;
@@ -448,10 +449,7 @@ impl PhysicalActor {
         let mut closing = Vec::new();
         for connection in self.connections.values() {
             if connection.remote != 0 && self.physical_active(connection.physical) {
-                closing.push((
-                    connection.physical,
-                    close_frame(connection.local, connection.remote, connection.full),
-                ));
+                closing.push((connection.physical, close_frame(connection)));
             }
             if let Some(channel) = &connection.channel {
                 channel.notify_closed("local close requested".into());
@@ -476,11 +474,15 @@ impl PhysicalActor {
     }
 }
 
-fn close_frame(local: u8, remote: u8, full: u32) -> Vec<u8> {
+fn close_frame(c: &super::LogicalConnection) -> Vec<u8> {
     LogicalFrame {
-        local,
-        remote,
-        full,
+        local: c.local,
+        remote: if c.peer_local != 0 {
+            c.peer_local
+        } else {
+            c.remote
+        },
+        full: c.full,
         encrypted: false,
         body: LogicalBody::Close(LogicalClose {
             reason: Some(15001),
