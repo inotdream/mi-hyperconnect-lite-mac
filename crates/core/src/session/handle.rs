@@ -230,6 +230,10 @@ impl Session {
     pub fn account(&self) -> &Account {
         &self.inner.account
     }
+
+    pub(crate) fn peer_lan_port(&self) -> Option<u16> {
+        *crate::common::lock_or_recover(&self.inner.peer_lan_port, "session.peer_lan_port")
+    }
     /// Lifecycle state is written only by `session::lifecycle`.
     pub fn state(&self) -> crate::session::SessionState {
         self.inner.lifecycle.state()

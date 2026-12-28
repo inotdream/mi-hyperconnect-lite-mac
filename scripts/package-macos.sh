@@ -78,6 +78,8 @@ ${ICON_PLIST}
     <true/>
     <key>NSLocalNetworkUsageDescription</key>
     <string>用于在局域网内发现并连接小米设备，进行文件互传与剪贴板同步。</string>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>用于在连接手机热点时通过低功耗蓝牙发现小米设备并建立高速局域网连接。</string>
     <key>NSBonjourServices</key>
     <array>
         <string>_lyra-mdns._udp</string>

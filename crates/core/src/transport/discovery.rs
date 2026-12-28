@@ -306,6 +306,7 @@ pub fn prefer_other_interface_in_subnet(
     )
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct DefaultRoute {
     iface: String,
@@ -315,6 +316,7 @@ struct DefaultRoute {
 
 /// Parse Linux `/proc/net/route` default IPv4 gateway routes (`Destination == 0`,
 /// `Mask == 0`, flags containing `RTF_UP | RTF_GATEWAY`), sorted by ascending metric.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn parse_default_routes(table: &str) -> Vec<DefaultRoute> {
     const RTF_UP_GATEWAY: u32 = 0x3;
     let mut routes = Vec::new();
@@ -374,6 +376,7 @@ fn parse_default_routes(table: &str) -> Vec<DefaultRoute> {
     routes
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn select_default_gateway_from(
     routes: &[DefaultRoute],
     preferred_local_ip: Option<Ipv4Addr>,
@@ -409,16 +412,75 @@ fn select_default_gateway_from(
 pub fn find_default_gateway_for_lan(
     preferred_local_ip: Option<Ipv4Addr>,
 ) -> Result<Option<(Ipv4Addr, Ipv4Addr)>> {
-    let Ok(table) = std::fs::read_to_string("/proc/net/route") else {
+    #[cfg(target_os = "macos")]
+    {
+        return find_macos_default_gateway(preferred_local_ip);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let Ok(table) = std::fs::read_to_string("/proc/net/route") else {
+            return Ok(None);
+        };
+        let routes = parse_default_routes(&table);
+        Ok(select_default_gateway_from(
+            &routes,
+            preferred_local_ip,
+            raw_ipv4_interfaces()?,
+            Path::new("/sys/class/net"),
+        ))
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_route_default(output: &str) -> Option<(String, Ipv4Addr)> {
+    let mut iface: Option<String> = None;
+    let mut gateway: Option<Ipv4Addr> = None;
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if let Some(val) = trimmed.strip_prefix("gateway:") {
+            if let Ok(ip) = val.trim().parse::<Ipv4Addr>()
+                && is_usable_lan_ipv4(ip)
+            {
+                gateway = Some(ip);
+            }
+        } else if let Some(val) = trimmed.strip_prefix("interface:") {
+            let name = val.trim();
+            if !name.is_empty() {
+                iface = Some(name.to_string());
+            }
+        }
+    }
+    Some((iface?, gateway?))
+}
+
+#[cfg(target_os = "macos")]
+fn find_macos_default_gateway(
+    preferred_local_ip: Option<Ipv4Addr>,
+) -> Result<Option<(Ipv4Addr, Ipv4Addr)>> {
+    let Ok(out) = std::process::Command::new("/sbin/route")
+        .args(["-n", "get", "default"])
+        .output()
+    else {
         return Ok(None);
     };
-    let routes = parse_default_routes(&table);
-    Ok(select_default_gateway_from(
-        &routes,
-        preferred_local_ip,
-        raw_ipv4_interfaces()?,
-        Path::new("/sys/class/net"),
-    ))
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let Some((iface, gateway)) = parse_macos_route_default(&text) else {
+        return Ok(None);
+    };
+    let ifaces = raw_ipv4_interfaces()?;
+    let iface_pairs: Vec<(Ipv4Addr, Ipv4Addr)> = ifaces
+        .into_iter()
+        .filter(|(name, ip, _)| name == &iface && is_usable_lan_ipv4(*ip))
+        .map(|(_, ip, mask)| (ip, mask))
+        .collect();
+    let Some(local_ip) = select_local_ip_for_peer(gateway, preferred_local_ip, &iface_pairs)
+    else {
+        return Ok(None);
+    };
+    Ok(Some((local_ip, gateway)))
 }
 
 /// Pure gateway-list decision behind [`is_peer_default_gateway`], split out so

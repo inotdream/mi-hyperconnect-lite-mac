@@ -2042,9 +2042,15 @@ mod imp {
                         Ok(Some(offer)) if offer.medium.is_p2p() => {
                             let is_lan = session.link_kind() == Some(LinkKind::Lan);
                             let prefer_p2p = session.prefer_p2p_upgrade();
-                            if is_lan && !prefer_p2p {
+                            let hotspot_gw = is_lan
+                                && prefer_p2p
+                                && crate::discovery::is_peer_default_gateway(
+                                    session.local_ip(),
+                                    session.peer_ip(),
+                                );
+                            if is_lan && (!prefer_p2p || hotspot_gw) {
                                 tracing::info!(
-                                    "[p2p-macos] session={} skipping inbound P2P offer full={full} (LAN mode; high_speed_transfer=false)",
+                                    "[p2p-macos] session={} skipping inbound P2P offer full={full} (prefer_p2p={prefer_p2p}, hotspot_gw={hotspot_gw})",
                                     session.log_id()
                                 );
                                 let _ = session.cancel_link_upgrade(full).await;

@@ -914,6 +914,14 @@ where
 
                 let (connect_done_tx, mut connect_done_rx) =
                     tmpsc::channel::<(u64, PeerKey, DeviceEndpoint, Result<Session, String>)>(16);
+                let (ble_hotspot_tx, mut ble_hotspot_rx) =
+                    tmpsc::channel::<DeviceEndpoint>(4);
+                let ble_hotspot_busy = Arc::new(AtomicBool::new(false));
+                let mut ble_hotspot_tick = tokio::time::interval_at(
+                    tokio::time::Instant::now() + Duration::from_secs(2),
+                    Duration::from_secs(20),
+                );
+                ble_hotspot_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
                 let (mut mdns_watcher, mut mdns_rx) = MdnsWatcher::start();
                 let mut net_check_tick = tokio::time::interval(Duration::from_secs(3));
@@ -1210,6 +1218,85 @@ where
                                 }
                             }
                         }
+                        // macOS BLE hotspot host discovery: find the phone hosting Personal Hotspot
+                        // (which does not advertise mDNS on its SoftAP gateway interface).
+                        _ = ble_hotspot_tick.tick(), if cfg!(target_os = "macos") => {
+                            if service_running
+                                && let Some((_, acc)) = &active_account
+                                && !ble_hotspot_busy.load(Ordering::Acquire)
+                                && let Ok(Some((local_ip, gw_ip))) =
+                                    mi_core::discovery::find_default_gateway_for_lan(None)
+                                && !devices_by_instance.values().any(|d| d.ip == gw_ip)
+                                && ble_hotspot_busy
+                                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                                    .is_ok()
+                            {
+                                let acc_clone = acc.clone();
+                                let dev_name = lock_unpoisoned(&cfg).device_name.clone();
+                                let skip_names: Vec<String> = devices_by_instance
+                                    .values()
+                                    .map(|d| d.name.clone())
+                                    .collect();
+                                let tx = ble_hotspot_tx.clone();
+                                let busy = ble_hotspot_busy.clone();
+                                tokio::spawn(async move {
+                                    match mi_core::transport::ble_macos::discover_hotspot_via_ble(
+                                        &acc_clone,
+                                        &dev_name,
+                                        local_ip,
+                                        gw_ip,
+                                        &skip_names,
+                                        Duration::from_secs(4),
+                                    )
+                                    .await
+                                    {
+                                        Ok(Some(ep)) => {
+                                            let _ = tx.send(ep).await;
+                                        }
+                                        Ok(None) => {}
+                                        Err(err) => {
+                                            tracing::debug!(
+                                                "[ble-macos] hotspot discovery skipped/failed: {err:#}"
+                                            );
+                                        }
+                                    }
+                                    busy.store(false, Ordering::Release);
+                                });
+                            }
+                        }
+
+                        Some(ep) = ble_hotspot_rx.recv() => {
+                            let key = (ep.ip, ep.port);
+                            tracing::info!(
+                                "BLE hotspot host discovered: {} ({}:{}) via {}",
+                                ep.name, ep.ip, ep.port, ep.local_ip
+                            );
+                            emit(DaemonEvent::Log(format!(
+                                "通过蓝牙发现热点主机：{} ({})",
+                                ep.name, ep.ip
+                            )));
+                            connect_backoff.remove(&key);
+                            device_last_seen.insert(ep.instance.clone(), Instant::now());
+                            devices_by_instance.insert(ep.instance.clone(), ep.clone());
+                            broadcast_devices(&devices_by_instance, &emit);
+                            if service_running
+                                && let Some((_, acc)) = &active_account
+                            {
+                                schedule_connect(
+                                    account_epoch,
+                                    ep,
+                                    acc,
+                                    &cfg,
+                                    &sessions,
+                                    &mut connecting,
+                                    &mut active_connect_aborts,
+                                    &connect_backoff,
+                                    &connect_done_tx,
+                                    false,
+                                );
+                            }
+                        }
+
                         Some(mdns_ev) = mdns_rx.recv() => {
                             match mdns_ev {
                                 MdnsEvent::Upsert(ep) => {
