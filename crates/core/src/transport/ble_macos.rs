@@ -440,15 +440,22 @@ mod imp {
         }
     }
 
+    fn ble_fallback_ip(name: &str) -> Ipv4Addr {
+        let h = Sha256::digest(name.as_bytes());
+        Ipv4Addr::new(169, 254, 200 + (h[0] % 50), 1 + (h[1] % 250))
+    }
+
     /// Scans nearby Xiaomi Lyra BLE peripherals on macOS CoreBluetooth, establishes a BLE
-    /// session, probes the hotspot gateway LAN endpoint while BLE is alive (matching HyperClix's
-    /// `probe_hotspot`), and returns either the upgraded LAN `Session` or the live BLE `Session`
-    /// fallback so the hotspot-hosting phone is always immediately usable for clipboard & transfer.
+    /// session, probes the phone's LAN or hotspot gateway endpoint while BLE is alive when a
+    /// local LAN IP is available, and returns either the upgraded LAN `Session` or the live BLE
+    /// `Session` fallback so nearby same-account phones work even across different networks
+    /// (e.g., phone on 5G, Mac on Wi-Fi/VPN) for clipboard sync and P2P handoffs.
+    #[allow(clippy::too_many_arguments)]
     pub async fn connect_hotspot_via_ble(
         account: &Account,
         device_name: &str,
-        local_ip: Ipv4Addr,
-        gateway_ip: Ipv4Addr,
+        local_ip: Option<Ipv4Addr>,
+        gateway_ip: Option<Ipv4Addr>,
         skip_names: &[String],
         scan_duration: Duration,
         lan_wifi_caps: Option<crate::WifiCapabilities>,
@@ -471,7 +478,7 @@ mod imp {
             .await
             .context("start CoreBluetooth LE scan")?;
         tokio::time::sleep(scan_duration).await;
-        let _ = central.stop_scan().await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), central.stop_scan()).await;
 
         let account_filter: [u8; 2] = Sha256::digest(account.uid.as_bytes())[..2]
             .try_into()
@@ -522,11 +529,13 @@ mod imp {
                 None => continue,
             };
 
-            let display_name = adv_name
-                .or(props.local_name)
-                .unwrap_or_else(|| format!("Xiaomi ({gateway_ip})"));
+            let display_name = adv_name.or(props.local_name).unwrap_or_else(|| {
+                gateway_ip
+                    .map(|g| format!("Xiaomi ({g})"))
+                    .unwrap_or_else(|| "Xiaomi (BLE)".to_string())
+            });
 
-            // Skip phones already connected via mDNS LAN so we probe the hotspot host directly.
+            // Skip phones already connected via LAN or BLE.
             if skip_names
                 .iter()
                 .any(|existing| !existing.is_empty() && existing.contains(&display_name))
@@ -542,12 +551,14 @@ mod imp {
         // Prefer exact same-account matches first.
         candidates.sort_by_key(|c| !c.3);
         tracing::info!(
-            "[ble-macos] hotspot BLE scan saw {total_peripherals} peripheral(s), matched {} candidate(s) for gateway {gateway_ip}",
+            "[ble-macos] BLE scan saw {total_peripherals} peripheral(s), matched {} candidate(s) (local_ip={local_ip:?}, gateway={gateway_ip:?})",
             candidates.len()
         );
 
+        let effective_local_ip = local_ip.unwrap_or(Ipv4Addr::UNSPECIFIED);
+
         for (peripheral, name, device_type, _same) in candidates.into_iter().take(3) {
-            tracing::info!("[ble-macos] probing candidate {name:?} over BLE GATT for hotspot port");
+            tracing::info!("[ble-macos] connecting to candidate {name:?} over BLE GATT");
             let ble_link = match MacBleLink::connect(
                 manager.clone(),
                 central.clone(),
@@ -558,18 +569,20 @@ mod imp {
             {
                 Ok(link) => link,
                 Err(err) => {
-                    tracing::debug!("[ble-macos] BLE connect to {name:?} failed: {err:#}");
-                    let _ = peripheral.disconnect().await;
+                    tracing::warn!("[ble-macos] BLE connect to {name:?} failed: {err:#}");
+                    let _ = tokio::time::timeout(Duration::from_secs(2), peripheral.disconnect())
+                        .await;
                     continue;
                 }
             };
+            let synthetic_ip = gateway_ip.unwrap_or_else(|| ble_fallback_ip(&name));
             let placeholder_ep = DeviceEndpoint {
-                local_ip,
-                ip: gateway_ip,
+                local_ip: effective_local_ip,
+                ip: synthetic_ip,
                 port: 0,
                 name: name.clone(),
                 device_type,
-                instance: format!("ble-hotspot-{gateway_ip}"),
+                instance: format!("ble-live-{synthetic_ip}"),
             };
             let opts = ConnectOptions {
                 device_name: device_name.to_string(),
@@ -584,54 +597,57 @@ mod imp {
                 {
                     Ok(pair) => pair,
                     Err(err) => {
-                        tracing::debug!("[ble-macos] start BLE session failed: {err:#}");
+                        tracing::warn!("[ble-macos] start BLE session failed: {err:#}");
                         continue;
                     }
                 };
             let ready = tokio::time::timeout(Duration::from_secs(9), waiting).await;
             if !matches!(ready, Ok(Ok(Ok(())))) {
-                let _ = ble_sess.close().await;
-                tracing::debug!("[ble-macos] BLE handshake for {name:?} did not complete");
+                let _ = tokio::time::timeout(Duration::from_secs(2), ble_sess.close()).await;
+                tracing::warn!("[ble-macos] BLE handshake for {name:?} did not complete: {ready:?}");
                 continue;
             }
 
             // Prefer the phone's real LAN IP/port reported in BLE Networking (`peer_lan_info`)
-            // — this works on office/home Wi-Fi even when mDNS multicast is blocked!
-            // Only fall back to `gateway_ip` when `peer_lan_info` has no IP (Personal Hotspot host).
+            // — this works on office/home Wi-Fi even when mDNS multicast is blocked.
+            // Fall back to `gateway_ip` when `peer_lan_info` has no IP (Personal Hotspot host).
             let (probe_ip, probe_port, is_real_lan) = if let Some(info) = ble_sess.peer_lan_info()
                 && info.port != 0
             {
-                (info.ip, info.port, true)
+                (Some(info.ip), info.port, true)
             } else if let Some(port) = ble_sess.peer_lan_port()
                 && port != 0
+                && let Some(gw) = gateway_ip
             {
-                (gateway_ip, port, false)
+                (Some(gw), port, false)
             } else {
-                (gateway_ip, 0, false)
+                (None, 0, false)
             };
 
-            if probe_port != 0 {
+            if let (Some(lip), Some(pip)) = (local_ip, probe_ip)
+                && probe_port != 0
+            {
                 let lan_ep = DeviceEndpoint {
-                    local_ip,
-                    ip: probe_ip,
+                    local_ip: lip,
+                    ip: pip,
                     port: probe_port,
                     name: name.clone(),
                     device_type,
                     instance: if is_real_lan {
-                        format!("ble-lan-{probe_ip}")
+                        format!("ble-lan-{pip}")
                     } else {
-                        format!("hotspot-{gateway_ip}")
+                        format!("hotspot-{pip}")
                     },
                 };
                 tracing::info!(
-                    "[ble-macos] probing phone LAN {probe_ip}:{probe_port} (real_lan={is_real_lan}) for {name:?} while BLE is active"
+                    "[ble-macos] probing phone LAN {pip}:{probe_port} (real_lan={is_real_lan}) for {name:?} while BLE is active"
                 );
                 let lan_opts = ConnectOptions {
-                    timeout: Duration::from_secs(5),
+                    timeout: Duration::from_secs(4),
                     ..opts
                 };
                 match tokio::time::timeout(
-                    Duration::from_secs(6),
+                    Duration::from_secs(4),
                     Session::connect(account, &lan_ep, lan_opts),
                 )
                 .await
@@ -639,38 +655,36 @@ mod imp {
                     Ok(Ok(lan_sess)) => {
                         let _ = ble_sess.close().await;
                         tracing::info!(
-                            "[ble-macos] phone {name:?} upgraded to LAN {probe_ip}:{probe_port}"
+                            "[ble-macos] phone {name:?} upgraded to LAN {pip}:{probe_port}"
                         );
                         return Ok(Some((lan_ep, lan_sess)));
                     }
                     Ok(Err(err)) => {
                         tracing::info!(
-                            "[ble-macos] LAN probe {probe_ip}:{probe_port} failed ({err:#}); keeping live BLE session"
+                            "[ble-macos] LAN probe {pip}:{probe_port} failed ({err:#}); keeping live BLE session"
                         );
                     }
                     Err(_) => {
                         tracing::info!(
-                            "[ble-macos] LAN probe {probe_ip}:{probe_port} timed out; keeping live BLE session"
+                            "[ble-macos] LAN probe {pip}:{probe_port} timed out; keeping live BLE session"
                         );
                     }
                 }
             }
 
-            // Fallback: keep the live BLE session directly (clipboard & P2P/transfer ready!).
+            // Keep the live BLE session directly (clipboard & P2P/transfer ready even across
+            // different networks such as phone on 5G and Mac on Wi-Fi/VPN!).
+            let ble_ip = probe_ip.unwrap_or_else(|| ble_fallback_ip(&name));
             let ble_ep = DeviceEndpoint {
-                local_ip,
-                ip: probe_ip,
+                local_ip: effective_local_ip,
+                ip: ble_ip,
                 port: if probe_port != 0 { probe_port } else { 1 },
                 name: name.clone(),
                 device_type,
-                instance: if is_real_lan {
-                    format!("ble-lan-{probe_ip}")
-                } else {
-                    format!("hotspot-{gateway_ip}")
-                },
+                instance: format!("ble-live-{ble_ip}"),
             };
             tracing::info!(
-                "[ble-macos] hotspot host {name:?} active over BLE (gateway {gateway_ip})"
+                "[ble-macos] peer {name:?} active over live BLE (ip={ble_ip}, clipboard/P2P ready)"
             );
             return Ok(Some((ble_ep, ble_sess)));
         }
@@ -686,8 +700,8 @@ pub use imp::connect_hotspot_via_ble;
 pub async fn connect_hotspot_via_ble(
     _account: &crate::identity::Account,
     _device_name: &str,
-    _local_ip: std::net::Ipv4Addr,
-    _gateway_ip: std::net::Ipv4Addr,
+    _local_ip: Option<std::net::Ipv4Addr>,
+    _gateway_ip: Option<std::net::Ipv4Addr>,
     _skip_names: &[String],
     _scan_duration: std::time::Duration,
     _lan_wifi_caps: Option<crate::WifiCapabilities>,

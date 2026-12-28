@@ -1089,13 +1089,23 @@ where
                         }
                     }
                     if !dropped_keys.is_empty() {
+                        let mut removed_ble_device = false;
                         for (key, name, reason) in dropped_keys {
                             if let Some(peer) = sessions.remove(&key) {
+                                let inst = peer.endpoint.instance.clone();
                                 let _ = peer.abort_workers();
+                                if inst.starts_with("ble-live-") {
+                                    devices_by_instance.remove(&inst);
+                                    device_last_seen.remove(&inst);
+                                    removed_ble_device = true;
+                                }
                             }
                             lock_unpoisoned(&cb_state.peers).remove(&key);
                             tracing::warn!("peer disconnected: {name} ({}:{}): {reason}", key.0, key.1);
                             emit(DaemonEvent::Log(format!("设备 {name} 已断开：{reason}")));
+                        }
+                        if removed_ble_device {
+                            broadcast_devices(&devices_by_instance, &emit);
                         }
                         broadcast_connected(&sessions, &emit);
                         mdns_watcher.refresh();
@@ -1220,87 +1230,128 @@ where
                                 }
                             }
                         }
-                        // macOS BLE hotspot host discovery: find the phone hosting Personal Hotspot
-                        // (which does not advertise mDNS on its SoftAP gateway interface).
+                        // macOS BLE discovery: finds nearby same-account Xiaomi devices even when
+                        // mDNS is unavailable (Personal Hotspot host, office Wi-Fi isolating mDNS,
+                        // VPN/TUN active, or phone on 5G / different Wi-Fi for BLE clipboard sync).
                         _ = ble_hotspot_tick.tick(), if cfg!(target_os = "macos") => {
                             if service_running
                                 && let Some((_, acc)) = &active_account
                                 && !ble_hotspot_busy.load(Ordering::Acquire)
-                                && let Ok(Some((local_ip, gw_ip))) =
-                                    mi_core::discovery::find_default_gateway_for_lan(None)
-                                && !devices_by_instance.values().any(|d| d.ip == gw_ip)
-                                && ble_hotspot_busy
-                                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                                    .is_ok()
                             {
-                                let acc_clone = acc.clone();
-                                let (dev_name, prefer_p2p) = {
-                                    let g = lock_unpoisoned(&cfg);
-                                    (g.device_name.clone(), g.high_speed_transfer)
-                                };
-                                let skip_names: Vec<String> = devices_by_instance
-                                    .values()
-                                    .map(|d| d.name.clone())
-                                    .collect();
-                                let epoch_now = account_epoch;
-                                let tx = ble_hotspot_tx.clone();
-                                let busy = ble_hotspot_busy.clone();
-                                tokio::spawn(async move {
-                                    let wlan = tokio::task::spawn_blocking(
-                                        mi_core::transport::p2p_win::detect_windows_wlan,
-                                    )
-                                    .await
+                                let gw_pair = mi_core::discovery::find_default_gateway_for_lan(None)
                                     .ok()
                                     .flatten();
-                                    let wifi_caps = wlan
-                                        .as_ref()
-                                        .map(|_| mi_core::WifiCapabilities::gc_capable());
-                                    let p2p_mac = wlan.as_ref().map(|w| w.mac_address.clone());
-                                    match mi_core::transport::ble_macos::connect_hotspot_via_ble(
-                                        &acc_clone,
-                                        &dev_name,
-                                        local_ip,
-                                        gw_ip,
-                                        &skip_names,
-                                        Duration::from_secs(4),
-                                        wifi_caps,
-                                        p2p_mac,
-                                        prefer_p2p,
-                                    )
-                                    .await
-                                    {
-                                        Ok(Some((ep, sess))) => {
-                                            if let Some(w) = wlan {
-                                                mi_core::transport::p2p_win::spawn_inbound_p2p_handler(
-                                                    sess.clone(),
-                                                    w.interface_name,
-                                                    w.mac_address,
+                                let local_ip = gw_pair.map(|(lip, _)| lip).or_else(|| {
+                                    mi_core::discovery::interfaces()
+                                        .ok()
+                                        .and_then(|ifaces| ifaces.into_iter().next().map(|i| i.address))
+                                });
+                                let gw_ip = gw_pair.map(|(_, gw)| gw);
+                                let has_ble_session = sessions.values().any(|p| {
+                                    p.session.link_kind() == Some(mi_core::session::LinkKind::Ble)
+                                });
+                                let gw_already_known = gw_ip.is_some_and(|gw| {
+                                    devices_by_instance.values().any(|d| d.ip == gw)
+                                });
+                                let should_scan =
+                                    sessions.is_empty() || (!has_ble_session && !gw_already_known);
+                                if should_scan
+                                    && ble_hotspot_busy
+                                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                                        .is_ok()
+                                {
+                                    let acc_clone = acc.clone();
+                                    let (dev_name, prefer_p2p) = {
+                                        let g = lock_unpoisoned(&cfg);
+                                        (g.device_name.clone(), g.high_speed_transfer)
+                                    };
+                                    let skip_names: Vec<String> = sessions
+                                        .values()
+                                        .map(|p| p.endpoint.name.clone())
+                                        .collect();
+                                    let epoch_now = account_epoch;
+                                    let tx = ble_hotspot_tx.clone();
+                                    let busy = ble_hotspot_busy.clone();
+                                    tokio::spawn(async move {
+                                        struct BusyGuard(Arc<AtomicBool>);
+                                        impl Drop for BusyGuard {
+                                            fn drop(&mut self) {
+                                                self.0.store(false, Ordering::Release);
+                                            }
+                                        }
+                                        let _guard = BusyGuard(busy);
+                                        let wlan = tokio::task::spawn_blocking(
+                                            mi_core::transport::p2p_win::detect_windows_wlan,
+                                        )
+                                        .await
+                                        .ok()
+                                        .flatten();
+                                        let wifi_caps = wlan
+                                            .as_ref()
+                                            .map(|_| mi_core::WifiCapabilities::gc_capable());
+                                        let p2p_mac = wlan.as_ref().map(|w| w.mac_address.clone());
+                                        let ble_res = tokio::time::timeout(
+                                            Duration::from_secs(25),
+                                            mi_core::transport::ble_macos::connect_hotspot_via_ble(
+                                                &acc_clone,
+                                                &dev_name,
+                                                local_ip,
+                                                gw_ip,
+                                                &skip_names,
+                                                Duration::from_secs(4),
+                                                wifi_caps,
+                                                p2p_mac,
+                                                prefer_p2p,
+                                            ),
+                                        )
+                                        .await;
+                                        match ble_res {
+                                            Ok(Ok(Some((ep, sess)))) => {
+                                                if let Some(w) = wlan {
+                                                    mi_core::transport::p2p_win::spawn_inbound_p2p_handler(
+                                                        sess.clone(),
+                                                        w.interface_name,
+                                                        w.mac_address,
+                                                    );
+                                                }
+                                                let _ = tx.send((epoch_now, ep, sess)).await;
+                                            }
+                                            Ok(Ok(None)) => {}
+                                            Ok(Err(err)) => {
+                                                tracing::warn!(
+                                                    "[ble-macos] BLE discovery failed: {err:#}"
                                                 );
                                             }
-                                            let _ = tx.send((epoch_now, ep, sess)).await;
+                                            Err(_) => {
+                                                tracing::warn!(
+                                                    "[ble-macos] BLE discovery attempt timed out after 25s"
+                                                );
+                                            }
                                         }
-                                        Ok(None) => {}
-                                        Err(err) => {
-                                            tracing::debug!(
-                                                "[ble-macos] hotspot discovery skipped/failed: {err:#}"
-                                            );
-                                        }
-                                    }
-                                    busy.store(false, Ordering::Release);
-                                });
+                                    });
+                                }
                             }
                         }
 
                         Some((epoch_now, ep, sess)) = ble_hotspot_rx.recv() => {
                             let key = (ep.ip, ep.port);
+                            let is_ble_only =
+                                sess.link_kind() == Some(mi_core::session::LinkKind::Ble);
                             tracing::info!(
-                                "BLE hotspot host connected: {} ({}:{}) via {}",
+                                "BLE peer connected: {} ({}:{}) via {} (ble_only={is_ble_only})",
                                 ep.name, ep.ip, ep.port, ep.local_ip
                             );
-                            emit(DaemonEvent::Log(format!(
-                                "通过蓝牙连上热点主机：{} ({})",
-                                ep.name, ep.ip
-                            )));
+                            if is_ble_only {
+                                emit(DaemonEvent::Log(format!(
+                                    "已通过蓝牙连接设备：{}（支持跨网文字剪贴板）",
+                                    ep.name
+                                )));
+                            } else {
+                                emit(DaemonEvent::Log(format!(
+                                    "通过蓝牙发现并连接设备：{} ({})",
+                                    ep.name, ep.ip
+                                )));
+                            }
                             connect_backoff.remove(&key);
                             device_last_seen.insert(ep.instance.clone(), Instant::now());
                             devices_by_instance.insert(ep.instance.clone(), ep.clone());
@@ -1412,8 +1463,8 @@ where
                                         // empty interface snapshot): clearing them would leave
                                         // the UI "connected" with an empty sendable list until
                                         // the next mDNS rediscovery. Everything else is reset.
-                                        devices_by_instance.retain(|_, ep| {
-                                            new_ips.contains(&ep.local_ip)
+                                        devices_by_instance.retain(|inst, ep| {
+                                            (new_ips.contains(&ep.local_ip) || inst.starts_with("ble-live-"))
                                                 && sessions.contains_key(&(ep.ip, ep.port))
                                         });
                                         device_last_seen.retain(|instance, _| {
@@ -1434,7 +1485,13 @@ where
                                             .filter(|(_, p)| {
                                                 !new_ips.contains(&p.endpoint.local_ip)
                                                     && !p2p_busy
-                                                    && p.session.link_kind() != Some(mi_core::session::LinkKind::Direct)
+                                                    && !matches!(
+                                                        p.session.link_kind(),
+                                                        Some(
+                                                            mi_core::session::LinkKind::Direct
+                                                                | mi_core::session::LinkKind::Ble
+                                                        )
+                                                    )
                                             })
                                             .map(|(&k, _)| k)
                                             .collect();
@@ -1513,6 +1570,7 @@ where
                             if let Some((_, acc)) = &active_account {
                                 let unique: BTreeMap<PeerKey, DeviceEndpoint> = devices_by_instance
                                     .values()
+                                    .filter(|e| !e.instance.starts_with("ble-live-"))
                                     .map(|e| ((e.ip, e.port), e.clone()))
                                     .collect();
                                 for ep in unique.into_values() {

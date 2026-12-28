@@ -72,6 +72,7 @@ fn is_excluded_lan_interface_name(name: &str) -> bool {
         || lower.starts_with("virbr")
         || lower.starts_with("veth")
         || lower.starts_with("tun")
+        || lower.starts_with("utun")
         || lower.starts_with("tap")
         || lower.starts_with("wg")
         || lower.starts_with("tailscale")
@@ -445,7 +446,7 @@ fn parse_macos_route_default(output: &str) -> Option<(String, Ipv4Addr)> {
             }
         } else if let Some(val) = trimmed.strip_prefix("interface:") {
             let name = val.trim();
-            if !name.is_empty() {
+            if !name.is_empty() && !is_excluded_lan_interface_name(name) {
                 iface = Some(name.to_string());
             }
         }
@@ -453,34 +454,84 @@ fn parse_macos_route_default(output: &str) -> Option<(String, Ipv4Addr)> {
     Some((iface?, gateway?))
 }
 
+/// Parse macOS `netstat -rn -f inet` default IPv4 routes, skipping VPN/TUN (`utun*`, `ppp*`, etc.)
+/// and link-layer (`link#...`) gateways so the physical LAN default gateway is still discovered
+/// even when a VPN/Clash TUN interface owns the primary default route.
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_netstat_default_routes(output: &str) -> Vec<(String, Ipv4Addr)> {
+    let mut out = Vec::new();
+    for line in output.lines() {
+        let mut cols = line.split_whitespace();
+        let (Some(dest), Some(gw), Some(_flags), Some(netif)) =
+            (cols.next(), cols.next(), cols.next(), cols.next())
+        else {
+            continue;
+        };
+        if dest != "default" {
+            continue;
+        }
+        if is_excluded_lan_interface_name(netif) {
+            continue;
+        }
+        let Ok(ip) = gw.parse::<Ipv4Addr>() else {
+            continue;
+        };
+        if !is_usable_lan_ipv4(ip) {
+            continue;
+        }
+        out.push((netif.to_string(), ip));
+    }
+    out
+}
+
 #[cfg(target_os = "macos")]
 fn find_macos_default_gateway(
     preferred_local_ip: Option<Ipv4Addr>,
 ) -> Result<Option<(Ipv4Addr, Ipv4Addr)>> {
-    let Ok(out) = std::process::Command::new("/sbin/route")
+    let mut candidates: Vec<(String, Ipv4Addr)> = Vec::new();
+    if let Ok(out) = std::process::Command::new("/sbin/route")
         .args(["-n", "get", "default"])
         .output()
-    else {
-        return Ok(None);
-    };
-    if !out.status.success() {
+        && out.status.success()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        if let Some(pair) = parse_macos_route_default(&text) {
+            candidates.push(pair);
+        }
+    }
+    if candidates.is_empty()
+        && let Ok(out) = std::process::Command::new("/usr/sbin/netstat")
+            .args(["-rn", "-f", "inet"])
+            .output()
+        && out.status.success()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        candidates = parse_macos_netstat_default_routes(&text);
+    }
+    if candidates.is_empty() {
         return Ok(None);
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let Some((iface, gateway)) = parse_macos_route_default(&text) else {
-        return Ok(None);
-    };
+
     let ifaces = raw_ipv4_interfaces()?;
-    let iface_pairs: Vec<(Ipv4Addr, Ipv4Addr)> = ifaces
-        .into_iter()
-        .filter(|(name, ip, _)| name == &iface && is_usable_lan_ipv4(*ip))
-        .map(|(_, ip, mask)| (ip, mask))
-        .collect();
-    let Some(local_ip) = select_local_ip_for_peer(gateway, preferred_local_ip, &iface_pairs)
-    else {
-        return Ok(None);
-    };
-    Ok(Some((local_ip, gateway)))
+    let mut fallback: Option<(Ipv4Addr, Ipv4Addr)> = None;
+    for (iface, gateway) in candidates {
+        let iface_pairs: Vec<(Ipv4Addr, Ipv4Addr)> = ifaces
+            .iter()
+            .filter(|(name, ip, _)| name == &iface && is_usable_lan_ipv4(*ip))
+            .map(|(_, ip, mask)| (*ip, *mask))
+            .collect();
+        let Some(local_ip) = select_local_ip_for_peer(gateway, preferred_local_ip, &iface_pairs)
+        else {
+            continue;
+        };
+        if preferred_local_ip == Some(local_ip) {
+            return Ok(Some((local_ip, gateway)));
+        }
+        if fallback.is_none() {
+            fallback = Some((local_ip, gateway));
+        }
+    }
+    Ok(fallback)
 }
 
 /// Pure gateway-list decision behind [`is_peer_default_gateway`], split out so
@@ -1898,5 +1949,23 @@ mod tests {
         let mut overflow = ep0;
         overflow.instance = "dev-overflow".into();
         assert!(!limiter.allow_upsert(&overflow, now + Duration::from_secs(20)));
+    }
+
+    #[test]
+    fn macos_netstat_default_routes_skips_utun_and_finds_physical_gateway() {
+        let sample = "\
+Routing tables
+
+Internet:
+Destination        Gateway            Flags               Netif Expire
+default            link#29            UCSg                utun6
+default            192.168.64.254     UGScIg                en0
+127.0.0.1          127.0.0.1          UH                    lo0
+";
+        let routes = parse_macos_netstat_default_routes(sample);
+        assert_eq!(
+            routes,
+            vec![("en0".to_string(), Ipv4Addr::new(192, 168, 64, 254))]
+        );
     }
 }
