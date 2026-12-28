@@ -138,7 +138,7 @@ struct HelloChallenge {
     server_proof: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 struct HelloAuth {
     op: String,
     client_proof: String,
@@ -150,11 +150,17 @@ struct HelloAuth {
     is_send_client: bool,
     #[serde(default)]
     append_files: Vec<PathBuf>,
+    #[cfg(target_os = "macos")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mirror: Option<std::net::SocketAddrV4>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct AuthAck {
     ok: bool,
+    #[cfg(target_os = "macos")]
+    #[serde(default)]
+    mirror: bool,
 }
 
 fn tokens_equal(a: &str, b: &str) -> bool {
@@ -363,6 +369,14 @@ async fn run_server_on_listener(
                 return;
             }
             let ack_json = br#"{"ok":true}"#;
+            #[cfg(target_os = "macos")]
+            if let Some(peer) = hello.mirror {
+                if cmd_tx.try_send(DaemonCommand::StartMirror(peer)).is_ok() {
+                    let _ =
+                        write_line_timeout(&mut write_half, br#"{"ok":true,"mirror":true}"#).await;
+                }
+                return;
+            }
             if hello.show_only {
                 on_show();
                 let _ = write_line_timeout(&mut write_half, ack_json).await;
@@ -488,6 +502,24 @@ fn perform_client_handshake(
     is_send_client: bool,
     append_files: &[PathBuf],
 ) -> Result<BufReader<TcpStream>> {
+    authenticate(
+        stream,
+        token,
+        HelloAuth {
+            show_only,
+            open_send,
+            is_send_client,
+            append_files: append_files.to_vec(),
+            ..Default::default()
+        },
+    )
+}
+
+fn authenticate(
+    stream: &mut TcpStream,
+    token: &str,
+    mut auth: HelloAuth,
+) -> Result<BufReader<TcpStream>> {
     let client_nonce = uuid::Uuid::new_v4().simple().to_string();
     let init = HelloInit {
         op: "hello_init".into(),
@@ -512,14 +544,8 @@ fn perform_client_handshake(
         tokens_equal(&challenge.server_proof, &expected_server_proof),
         "daemon IPC server authentication proof mismatch (possible stale endpoint)"
     );
-    let auth = HelloAuth {
-        op: "hello_auth".into(),
-        client_proof: compute_client_proof(token, &client_nonce, &challenge.server_nonce),
-        show_only,
-        open_send,
-        is_send_client,
-        append_files: append_files.to_vec(),
-    };
+    auth.op = "hello_auth".into();
+    auth.client_proof = compute_client_proof(token, &client_nonce, &challenge.server_nonce);
     writeln!(stream, "{}", serde_json::to_string(&auth)?)?;
     stream.flush()?;
 
@@ -528,7 +554,31 @@ fn perform_client_handshake(
     let ack: AuthAck =
         serde_json::from_str(ack_line.trim()).context("invalid daemon IPC acknowledgement")?;
     anyhow::ensure!(ack.ok, "daemon IPC rejected mutual authentication");
+    #[cfg(target_os = "macos")]
+    anyhow::ensure!(
+        auth.mirror.is_none() || ack.mirror,
+        "请退出旧版后台服务，再打开新版应用"
+    );
     Ok(reader)
+}
+
+/// Only the authenticated daemon owns the live device sessions.
+#[cfg(target_os = "macos")]
+pub fn request_mirror(peer: std::net::SocketAddrV4) -> Result<()> {
+    let ep = load_endpoint().context("请先打开小米互联轻量版并连接手机")?;
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, ep.port));
+    let mut stream = TcpStream::connect_timeout(&addr, IPC_AUTH_TIMEOUT)?;
+    stream.set_read_timeout(Some(IPC_AUTH_TIMEOUT))?;
+    stream.set_write_timeout(Some(IPC_WRITE_TIMEOUT))?;
+    authenticate(
+        &mut stream,
+        &ep.token,
+        HelloAuth {
+            mirror: Some(peer),
+            ..Default::default()
+        },
+    )?;
+    Ok(())
 }
 
 /// Ask an already-running daemon to open/focus the settings window.
@@ -1035,6 +1085,8 @@ mod tests {
                 |_| {},
             ));
 
+            #[cfg(target_os = "macos")]
+            let mirror_token = token.clone();
             let valid = tokio::task::spawn_blocking(move || {
                 let mut stream = TcpStream::connect(addr).unwrap();
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
@@ -1043,6 +1095,31 @@ mod tests {
             .await
             .unwrap();
             assert!(valid);
+
+            #[cfg(target_os = "macos")]
+            {
+                let peer = std::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, 51888);
+                let mut commands = _cmd_rx;
+                tokio::task::spawn_blocking(move || {
+                    let mut stream = TcpStream::connect(addr).unwrap();
+                    stream.set_read_timeout(Some(IPC_AUTH_TIMEOUT)).unwrap();
+                    authenticate(
+                        &mut stream,
+                        &mirror_token,
+                        HelloAuth {
+                            mirror: Some(peer),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                })
+                .await
+                .unwrap();
+                assert!(
+                    matches!(commands.try_recv(), Ok(DaemonCommand::StartMirror(p)) if p == peer)
+                );
+                assert!(commands.try_recv().is_err());
+            }
 
             let wrong = tokio::task::spawn_blocking(move || {
                 let mut stream = TcpStream::connect(addr).unwrap();

@@ -8,6 +8,8 @@ mod daemon;
 mod diagnostics;
 mod icon;
 mod ipc;
+#[cfg(target_os = "macos")]
+mod mirror;
 mod popup_win32;
 mod shell_menu;
 mod single_instance;
@@ -36,6 +38,15 @@ struct Cli {
     /// Open Settings / Feature Hub GUI attached to the running background daemon.
     #[arg(long)]
     settings: bool,
+
+    /// Mirror an already connected phone (its LAN discovery IP:port).
+    #[cfg(target_os = "macos")]
+    #[arg(long, value_name = "IP:PORT")]
+    mirror: Option<std::net::SocketAddrV4>,
+
+    #[cfg(target_os = "macos")]
+    #[arg(long, hide = true, requires = "mirror")]
+    mirror_pipe: bool,
 
     /// Open the Light-Mode Send Files window, optionally preloaded with files/folders.
     #[arg(long, num_args = 0..)]
@@ -69,6 +80,14 @@ struct Cli {
 fn main() -> Result<()> {
     win32_window::enable_dpi_awareness();
     let cli = Cli::parse();
+    #[cfg(target_os = "macos")]
+    if let Some(peer) = cli.mirror {
+        return if cli.mirror_pipe {
+            mirror::open_window(peer)
+        } else {
+            ipc::request_mirror(peer)
+        };
+    }
     // Attach parent console ONLY for CLI commands in Windows Release builds (fixes AUDIT 3.3).
     let is_cli = cli.status || !cli.send.is_empty();
     if is_cli {

@@ -370,7 +370,6 @@ impl Session {
     /// One CAST SDK connection per session, with an independent lease for each
     /// screen owner. Near-field upgrades retain it until the session closes.
     /// Cloning a Channel preserves its existing lease.
-    #[allow(dead_code)]
     pub(crate) async fn open_cast(&self) -> Result<Channel> {
         let pool = self.inner.cast.clone();
         let mut current = pool.current.lock().await;
@@ -410,6 +409,22 @@ impl Session {
                 runtime: tokio::runtime::Handle::current(),
             })),
         })
+    }
+    /// Retire only the last mirror's CAST transport. Never close a replacement
+    /// channel, another screen's lease, or the underlying device session.
+    pub(crate) async fn close_mirror_cast(&self, cast: &Channel) -> Result<()> {
+        cast.close().await?;
+        let mut current = self.inner.cast.current.lock().await;
+        if let Some(idle) = current.take_if(|shared| {
+            Arc::ptr_eq(&shared.channel.inner, &cast.inner)
+                && shared.users.load(Ordering::Acquire) == 0
+        }) && !idle.channel.is_closed()
+        {
+            tokio::time::timeout(Duration::from_secs(3), idle.channel.close_transport())
+                .await
+                .context("关闭投屏通道超时")??;
+        }
+        Ok(())
     }
     /// Ask the actor to resend the SDK port request for a channel that the
     /// phone confirmed only after our first attempt.

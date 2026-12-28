@@ -35,6 +35,8 @@ pub enum DaemonCommand {
     Logout,
     RefreshDevices,
     ConnectDevice(DeviceEndpoint),
+    #[cfg(target_os = "macos")]
+    StartMirror(std::net::SocketAddrV4),
     SendFiles(DeviceEndpoint, Vec<PathBuf>),
     UpdateConfig(AppConfig),
     UpdateWindowPos { is_send: bool, pos: [f32; 2] },
@@ -1704,6 +1706,17 @@ where
                                     connect_backoff.remove(&key);
                                     emit(DaemonEvent::Log(format!("正在连接 {} ({})…", ep.name, ep.ip)));
                                     schedule_connect(account_epoch, ep, acc, &cfg, &sessions, &mut connecting, &mut active_connect_aborts, &connect_backoff, &connect_done_tx, true);
+                                }
+                                #[cfg(target_os = "macos")]
+                                DaemonCommand::StartMirror(addr) => {
+                                    let session = sessions.get(&(*addr.ip(), addr.port()))
+                                        .filter(|peer| !peer.session.is_closed())
+                                        .map(|peer| peer.session.clone());
+                                    tokio::spawn(async move {
+                                        if let Err(e) = crate::mirror::launch(addr, session).await {
+                                            tracing::warn!("无法打开投屏窗口：{e:#}");
+                                        }
+                                    });
                                 }
                                 DaemonCommand::SendFiles(ep, raw_paths) => {
                                     let Some((_, acc)) = active_account.clone() else {

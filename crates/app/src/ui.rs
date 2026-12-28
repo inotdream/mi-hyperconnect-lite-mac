@@ -159,6 +159,8 @@ pub struct MiApp {
     session_status: String,
     devices: Vec<DeviceEndpoint>,
     connected_peers: Vec<(std::net::Ipv4Addr, u16)>,
+    #[cfg(target_os = "macos")]
+    mirror_error: Option<std::time::Instant>,
     send_queue: Vec<PathBuf>,
     send_mode: SendUiMode,
     pocket_opened_at: std::time::Instant,
@@ -352,6 +354,8 @@ impl MiApp {
             session_status,
             devices,
             connected_peers,
+            #[cfg(target_os = "macos")]
+            mirror_error: None,
             send_queue: initial_send_files,
             send_mode,
             pocket_opened_at: std::time::Instant::now(),
@@ -1222,7 +1226,15 @@ impl MiApp {
                     .map(|a| a.display_name())
                     .unwrap_or_else(|| "未登录小米账号".into());
                 let online_count = self.connected_peers.len();
-                let (sub_text, sub_color) = if self.account.is_none() {
+                #[cfg(target_os = "macos")]
+                let mirror_failed = self
+                    .mirror_error
+                    .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(4));
+                #[cfg(not(target_os = "macos"))]
+                let mirror_failed = false;
+                let (sub_text, sub_color) = if mirror_failed {
+                    ("投屏请求未发送，请检查后台服务".into(), RED)
+                } else if self.account.is_none() {
                     ("点击右侧完成扫码登录".to_string(), TEXT_MUTED)
                 } else if online_count > 0 {
                     (format!("● 已连接 {online_count} 台设备"), GREEN_TEXT)
@@ -1232,7 +1244,10 @@ impl MiApp {
                         BLUE_LINK,
                     )
                 } else {
-                    ("● 服务运行中，正在搜索局域网设备…".to_string(), TEXT_SECONDARY)
+                    (
+                        "● 服务运行中，正在搜索局域网设备…".to_string(),
+                        TEXT_SECONDARY,
+                    )
                 };
                 ui.painter().text(
                     Pos2::new(av_rect.right() + 12.0, acct_card.center().y - 8.5),
@@ -1259,8 +1274,12 @@ impl MiApp {
                 ui.add_space(12.0);
 
                 // Section: 附近与在线设备
-                if paint_section_header(ui, width, "附近与在线设备", Some(("刷新", "hub_refresh_dev")))
-                    && let Some(d) = &self.daemon
+                if paint_section_header(
+                    ui,
+                    width,
+                    "附近与在线设备",
+                    Some(("刷新", "hub_refresh_dev")),
+                ) && let Some(d) = &self.daemon
                 {
                     let _ = d.tx.try_send(DaemonCommand::RefreshDevices);
                 }
@@ -1294,54 +1313,98 @@ impl MiApp {
                         Sense::hover(),
                     );
                     paint_apple_card(ui, dcard);
-                    for (i, ep) in devs.iter().take(visible).enumerate() {
-                        let y = dcard.top() + 2.0 + i as f32 * dev_row_h;
-                        let r = Rect::from_min_size(
-                            Pos2::new(dcard.left(), y),
-                            Vec2::new(width, dev_row_h),
-                        );
-                        if i > 0 {
-                            ui.painter().line_segment(
-                                [
-                                    Pos2::new(r.left() + pad, r.top()),
-                                    Pos2::new(r.right() - pad, r.top()),
-                                ],
-                                Stroke::new(0.8_f32, DIVIDER),
+                    let mut paint_row =
+                        |ui: &mut egui::Ui, i: usize, ep: &DeviceEndpoint, r: Rect| {
+                            if i > 0 {
+                                ui.painter().line_segment(
+                                    [
+                                        Pos2::new(r.left() + pad, r.top()),
+                                        Pos2::new(r.right() - pad, r.top()),
+                                    ],
+                                    Stroke::new(0.8_f32, DIVIDER),
+                                );
+                            }
+                            let is_conn = connected.contains(&(ep.ip, ep.port));
+                            let icon_rect = Rect::from_min_size(
+                                Pos2::new(r.left() + pad, r.center().y - 16.0),
+                                Vec2::splat(32.0),
                             );
-                        }
-                        let is_conn = connected.contains(&(ep.ip, ep.port));
-                        let icon_rect = Rect::from_min_size(
-                            Pos2::new(r.left() + pad, r.center().y - 16.0),
-                            Vec2::splat(32.0),
-                        );
-                        draw_device_icon(ui, icon_rect, ep.device_type, is_conn);
-                        ui.painter().text(
-                            Pos2::new(icon_rect.right() + 10.0, r.center().y - 8.5),
-                            Align2::LEFT_CENTER,
-                            ellipsize_path(&ep.name, 22),
-                            FontId::proportional(13.0),
-                            TEXT_PRIMARY,
-                        );
-                        let meta = if is_conn {
-                            format!("● 已连接 · {}", ep.ip)
-                        } else {
-                            format!("已发现 · {}", ep.ip)
+                            draw_device_icon(ui, icon_rect, ep.device_type, is_conn);
+                            let name_limit = if cfg!(target_os = "macos") && is_conn {
+                                14
+                            } else {
+                                22
+                            };
+                            ui.painter().text(
+                                Pos2::new(icon_rect.right() + 10.0, r.center().y - 8.5),
+                                Align2::LEFT_CENTER,
+                                ellipsize_path(&ep.name, name_limit),
+                                FontId::proportional(13.0),
+                                TEXT_PRIMARY,
+                            );
+                            let meta = if is_conn {
+                                format!("● 已连接 · {}", ep.ip)
+                            } else {
+                                format!("已发现 · {}", ep.ip)
+                            };
+                            ui.painter().text(
+                                Pos2::new(icon_rect.right() + 10.0, r.center().y + 9.5),
+                                Align2::LEFT_CENTER,
+                                meta,
+                                FontId::proportional(11.0),
+                                if is_conn { GREEN_TEXT } else { TEXT_MUTED },
+                            );
+                            let send_btn = Rect::from_min_size(
+                                Pos2::new(r.right() - pad - 66.0, r.center().y - 14.0),
+                                Vec2::new(66.0, 28.0),
+                            );
+                            #[cfg(target_os = "macos")]
+                            if is_conn {
+                                let mirror = Rect::from_min_size(
+                                    send_btn.min - Vec2::new(62.0, 0.0),
+                                    Vec2::new(56.0, 28.0),
+                                );
+                                if paint_soft_button(ui, mirror, "投屏", &format!("hub_mirror_{i}"))
+                                    .clicked()
+                                    && let Some(d) = &self.daemon
+                                {
+                                    let peer = std::net::SocketAddrV4::new(ep.ip, ep.port);
+                                    self.mirror_error =
+                                        d.tx.try_send(DaemonCommand::StartMirror(peer))
+                                            .err()
+                                            .map(|_| std::time::Instant::now());
+                                    ctx.request_repaint();
+                                    ctx.request_repaint_after(std::time::Duration::from_secs(4));
+                                }
+                            }
+                            if paint_soft_button(ui, send_btn, "发文件", &format!("hub_send_{i}"))
+                                .clicked()
+                            {
+                                self.open_send_window(ctx);
+                            }
                         };
-                        ui.painter().text(
-                            Pos2::new(icon_rect.right() + 10.0, r.center().y + 9.5),
-                            Align2::LEFT_CENTER,
-                            meta,
-                            FontId::proportional(11.0),
-                            if is_conn { GREEN_TEXT } else { TEXT_MUTED },
-                        );
-                        let send_btn = Rect::from_min_size(
-                            Pos2::new(r.right() - pad - 66.0, r.center().y - 14.0),
-                            Vec2::new(66.0, 28.0),
-                        );
-                        if paint_soft_button(ui, send_btn, "发文件", &format!("hub_send_{i}"))
-                            .clicked()
-                        {
-                            self.open_send_window(ctx);
+                    if cfg!(target_os = "macos") && devs.len() > visible {
+                        let area = dcard.shrink2(Vec2::new(0.0, 2.0));
+                        let mut list = ui.new_child(egui::UiBuilder::new().max_rect(area));
+                        egui::ScrollArea::vertical()
+                            .id_salt("hub_devices")
+                            .show_rows(&mut list, dev_row_h, devs.len(), |ui, rows| {
+                                for i in rows {
+                                    let (r, _) = ui.allocate_exact_size(
+                                        Vec2::new(ui.available_width(), dev_row_h),
+                                        Sense::hover(),
+                                    );
+                                    paint_row(ui, i, &devs[i], r);
+                                }
+                            });
+                    } else {
+                        for (i, ep) in devs.iter().take(visible).enumerate() {
+                            let y = dcard.top() + 2.0 + i as f32 * dev_row_h;
+                            let r = Rect::from_min_size(
+                                Pos2::new(dcard.left(), y),
+                                Vec2::new(width, dev_row_h),
+                            );
+                            paint_row(ui, i, ep, r);
                         }
                     }
                 }
@@ -5890,7 +5953,7 @@ fn draw_demo_qr(ui: &mut egui::Ui, size: f32) {
     }
 }
 
-fn install_light_theme_and_fonts(ctx: &egui::Context) {
+pub(crate) fn install_light_theme_and_fonts(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::light();
     visuals.window_fill = WIN_BG;
     visuals.panel_fill = WIN_BG;
