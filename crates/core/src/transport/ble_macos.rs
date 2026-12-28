@@ -429,17 +429,21 @@ mod imp {
         }
     }
 
-    /// Scans nearby Xiaomi Lyra BLE peripherals on macOS CoreBluetooth and performs a short
-    /// BLE handshake to learn the ephemeral UDP/KCP port of the phone hosting the Personal Hotspot
-    /// at `gateway_ip`.
-    pub async fn discover_hotspot_via_ble(
+    /// Scans nearby Xiaomi Lyra BLE peripherals on macOS CoreBluetooth, establishes a BLE
+    /// session, probes the hotspot gateway LAN endpoint while BLE is alive (matching HyperClix's
+    /// `probe_hotspot`), and returns either the upgraded LAN `Session` or the live BLE `Session`
+    /// fallback so the hotspot-hosting phone is always immediately usable for clipboard & transfer.
+    pub async fn connect_hotspot_via_ble(
         account: &Account,
         device_name: &str,
         local_ip: Ipv4Addr,
         gateway_ip: Ipv4Addr,
         skip_names: &[String],
         scan_duration: Duration,
-    ) -> Result<Option<DeviceEndpoint>> {
+        lan_wifi_caps: Option<crate::WifiCapabilities>,
+        lan_p2p_mac: Option<String>,
+        prefer_p2p_upgrade: bool,
+    ) -> Result<Option<(DeviceEndpoint, Session)>> {
         let manager = Manager::new()
             .await
             .context("init macOS CoreBluetooth manager")?;
@@ -551,11 +555,15 @@ mod imp {
             };
             let opts = ConnectOptions {
                 device_name: device_name.to_string(),
+                wifi_capabilities: lan_wifi_caps,
+                p2p_device_address: lan_p2p_mac.clone(),
+                prefer_p2p_upgrade,
                 timeout: Duration::from_secs(9),
                 ..Default::default()
             };
-            let (sess, waiting) =
-                match Session::start_link(account, &placeholder_ep, opts, Box::new(ble_link)) {
+            let (ble_sess, waiting) =
+                match Session::start_link(account, &placeholder_ep, opts.clone(), Box::new(ble_link))
+                {
                     Ok(pair) => pair,
                     Err(err) => {
                         tracing::debug!("[ble-macos] start BLE session failed: {err:#}");
@@ -563,59 +571,90 @@ mod imp {
                     }
                 };
             let ready = tokio::time::timeout(Duration::from_secs(9), waiting).await;
-            let lan_port = sess.peer_lan_port();
-            let _ = sess.close().await;
+            if !matches!(ready, Ok(Ok(Ok(())))) {
+                let _ = ble_sess.close().await;
+                tracing::debug!("[ble-macos] BLE handshake for {name:?} did not complete");
+                continue;
+            }
 
-            match (ready, lan_port) {
-                (Ok(Ok(Ok(()))), Some(port)) if port != 0 => {
-                    tracing::info!(
-                        "[ble-macos] discovered hotspot host {name:?} LAN endpoint {gateway_ip}:{port}"
-                    );
-                    return Ok(Some(DeviceEndpoint {
-                        local_ip,
-                        ip: gateway_ip,
-                        port,
-                        name,
-                        device_type,
-                        instance: format!("hotspot-{gateway_ip}"),
-                    }));
-                }
-                (_, Some(port)) if port != 0 => {
-                    tracing::info!(
-                        "[ble-macos] learned hotspot host {name:?} port {gateway_ip}:{port}"
-                    );
-                    return Ok(Some(DeviceEndpoint {
-                        local_ip,
-                        ip: gateway_ip,
-                        port,
-                        name,
-                        device_type,
-                        instance: format!("hotspot-{gateway_ip}"),
-                    }));
-                }
-                (res, port) => {
-                    tracing::debug!(
-                        "[ble-macos] BLE probe for {name:?} did not yield LAN port (ready_ok={}, port={port:?})",
-                        matches!(res, Ok(Ok(Ok(()))))
-                    );
+            // While BLE is alive, probe the hotspot gateway LAN port if announced (HyperClix flow).
+            if let Some(port) = ble_sess.peer_lan_port()
+                && port != 0
+            {
+                let lan_ep = DeviceEndpoint {
+                    local_ip,
+                    ip: gateway_ip,
+                    port,
+                    name: name.clone(),
+                    device_type,
+                    instance: format!("hotspot-{gateway_ip}"),
+                };
+                tracing::info!(
+                    "[ble-macos] probing hotspot gateway LAN {gateway_ip}:{port} for {name:?} while BLE is active"
+                );
+                let lan_opts = ConnectOptions {
+                    timeout: Duration::from_secs(4),
+                    ..opts
+                };
+                match tokio::time::timeout(
+                    Duration::from_secs(5),
+                    Session::connect(account, &lan_ep, lan_opts),
+                )
+                .await
+                {
+                    Ok(Ok(lan_sess)) => {
+                        let _ = ble_sess.close().await;
+                        tracing::info!(
+                            "[ble-macos] hotspot host {name:?} upgraded to LAN {gateway_ip}:{port}"
+                        );
+                        return Ok(Some((lan_ep, lan_sess)));
+                    }
+                    Ok(Err(err)) => {
+                        tracing::info!(
+                            "[ble-macos] hotspot LAN probe {gateway_ip}:{port} failed ({err:#}); keeping live BLE session"
+                        );
+                    }
+                    Err(_) => {
+                        tracing::info!(
+                            "[ble-macos] hotspot LAN probe {gateway_ip}:{port} timed out; keeping live BLE session"
+                        );
+                    }
                 }
             }
+
+            // Fallback: keep the live BLE session directly (clipboard & P2P/transfer ready!).
+            let ble_ep = DeviceEndpoint {
+                local_ip,
+                ip: gateway_ip,
+                port: ble_sess.peer_lan_port().unwrap_or(1),
+                name: name.clone(),
+                device_type,
+                instance: format!("hotspot-{gateway_ip}"),
+            };
+            tracing::info!(
+                "[ble-macos] hotspot host {name:?} active over BLE (gateway {gateway_ip})"
+            );
+            return Ok(Some((ble_ep, ble_sess)));
         }
         Ok(None)
     }
 }
 
 #[cfg(target_os = "macos")]
-pub use imp::discover_hotspot_via_ble;
+pub use imp::connect_hotspot_via_ble;
 
 #[cfg(not(target_os = "macos"))]
-pub async fn discover_hotspot_via_ble(
+#[allow(clippy::too_many_arguments)]
+pub async fn connect_hotspot_via_ble(
     _account: &crate::identity::Account,
     _device_name: &str,
     _local_ip: std::net::Ipv4Addr,
     _gateway_ip: std::net::Ipv4Addr,
     _skip_names: &[String],
     _scan_duration: std::time::Duration,
-) -> crate::Result<Option<crate::discovery::DeviceEndpoint>> {
+    _lan_wifi_caps: Option<crate::WifiCapabilities>,
+    _lan_p2p_mac: Option<String>,
+    _prefer_p2p_upgrade: bool,
+) -> crate::Result<Option<(crate::discovery::DeviceEndpoint, crate::session::Session)>> {
     Ok(None)
 }
