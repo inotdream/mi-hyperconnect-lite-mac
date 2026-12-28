@@ -595,27 +595,43 @@ mod imp {
                 continue;
             }
 
-            // While BLE is alive, probe the hotspot gateway LAN port if announced (HyperClix flow).
-            if let Some(port) = ble_sess.peer_lan_port()
+            // Prefer the phone's real LAN IP/port reported in BLE Networking (`peer_lan_info`)
+            // — this works on office/home Wi-Fi even when mDNS multicast is blocked!
+            // Only fall back to `gateway_ip` when `peer_lan_info` has no IP (Personal Hotspot host).
+            let (probe_ip, probe_port, is_real_lan) = if let Some(info) = ble_sess.peer_lan_info()
+                && info.port != 0
+            {
+                (info.ip, info.port, true)
+            } else if let Some(port) = ble_sess.peer_lan_port()
                 && port != 0
             {
+                (gateway_ip, port, false)
+            } else {
+                (gateway_ip, 0, false)
+            };
+
+            if probe_port != 0 {
                 let lan_ep = DeviceEndpoint {
                     local_ip,
-                    ip: gateway_ip,
-                    port,
+                    ip: probe_ip,
+                    port: probe_port,
                     name: name.clone(),
                     device_type,
-                    instance: format!("hotspot-{gateway_ip}"),
+                    instance: if is_real_lan {
+                        format!("ble-lan-{probe_ip}")
+                    } else {
+                        format!("hotspot-{gateway_ip}")
+                    },
                 };
                 tracing::info!(
-                    "[ble-macos] probing hotspot gateway LAN {gateway_ip}:{port} for {name:?} while BLE is active"
+                    "[ble-macos] probing phone LAN {probe_ip}:{probe_port} (real_lan={is_real_lan}) for {name:?} while BLE is active"
                 );
                 let lan_opts = ConnectOptions {
-                    timeout: Duration::from_secs(4),
+                    timeout: Duration::from_secs(5),
                     ..opts
                 };
                 match tokio::time::timeout(
-                    Duration::from_secs(5),
+                    Duration::from_secs(6),
                     Session::connect(account, &lan_ep, lan_opts),
                 )
                 .await
@@ -623,18 +639,18 @@ mod imp {
                     Ok(Ok(lan_sess)) => {
                         let _ = ble_sess.close().await;
                         tracing::info!(
-                            "[ble-macos] hotspot host {name:?} upgraded to LAN {gateway_ip}:{port}"
+                            "[ble-macos] phone {name:?} upgraded to LAN {probe_ip}:{probe_port}"
                         );
                         return Ok(Some((lan_ep, lan_sess)));
                     }
                     Ok(Err(err)) => {
                         tracing::info!(
-                            "[ble-macos] hotspot LAN probe {gateway_ip}:{port} failed ({err:#}); keeping live BLE session"
+                            "[ble-macos] LAN probe {probe_ip}:{probe_port} failed ({err:#}); keeping live BLE session"
                         );
                     }
                     Err(_) => {
                         tracing::info!(
-                            "[ble-macos] hotspot LAN probe {gateway_ip}:{port} timed out; keeping live BLE session"
+                            "[ble-macos] LAN probe {probe_ip}:{probe_port} timed out; keeping live BLE session"
                         );
                     }
                 }
@@ -643,11 +659,15 @@ mod imp {
             // Fallback: keep the live BLE session directly (clipboard & P2P/transfer ready!).
             let ble_ep = DeviceEndpoint {
                 local_ip,
-                ip: gateway_ip,
-                port: ble_sess.peer_lan_port().unwrap_or(1),
+                ip: probe_ip,
+                port: if probe_port != 0 { probe_port } else { 1 },
                 name: name.clone(),
                 device_type,
-                instance: format!("hotspot-{gateway_ip}"),
+                instance: if is_real_lan {
+                    format!("ble-lan-{probe_ip}")
+                } else {
+                    format!("hotspot-{gateway_ip}")
+                },
             };
             tracing::info!(
                 "[ble-macos] hotspot host {name:?} active over BLE (gateway {gateway_ip})"

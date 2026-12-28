@@ -317,7 +317,7 @@ impl Session {
         crate::common::lock_or_recover(&self.inner.peer_short, "session.peer_short").clone()
     }
     #[allow(dead_code)]
-    fn peer_lan_info(&self) -> Option<crate::session::PeerLanInfo> {
+    pub(crate) fn peer_lan_info(&self) -> Option<crate::session::PeerLanInfo> {
         crate::common::lock_or_recover(&self.inner.peer_lan, "session.peer_lan").clone()
     }
     pub(crate) fn peer_service_data(&self, unique_name: &str) -> Option<Vec<u8>> {
