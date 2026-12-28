@@ -244,7 +244,12 @@ impl MiApp {
                     port: 51888,
                     name: "Xiaomi Pad".into(),
                     device_type: 2,
-                    instance: "demo2".into(),
+                    instance: if cfg!(target_os = "macos") {
+                        "ble-live-demo2"
+                    } else {
+                        "demo2"
+                    }
+                    .into(),
                 },
             ];
             (
@@ -1245,7 +1250,7 @@ impl MiApp {
                     )
                 } else {
                     (
-                        "● 服务运行中，正在搜索局域网设备…".to_string(),
+                        "● 服务运行中，正在搜索附近设备…".to_string(),
                         TEXT_SECONDARY,
                     )
                 };
@@ -1292,18 +1297,24 @@ impl MiApp {
                         ui.allocate_exact_size(Vec2::new(width, 84.0), Sense::hover());
                     paint_apple_card(ui, empty_card);
                     ui.painter().text(
-                        Pos2::new(empty_card.center().x, empty_card.center().y - 9.0),
+                        Pos2::new(empty_card.center().x, empty_card.top() + 22.0),
                         Align2::CENTER_CENTER,
                         "暂未发现附近的小米设备",
                         FontId::proportional(13.0),
                         TEXT_SECONDARY,
                     );
-                    ui.painter().text(
-                        Pos2::new(empty_card.center().x, empty_card.center().y + 11.0),
-                        Align2::CENTER_CENTER,
-                        "请确保手机/平板与本机处于同一 Wi-Fi 并已登录同一小米账号",
-                        FontId::proportional(11.0),
-                        TEXT_MUTED,
+                    let subtitle = if cfg!(target_os = "macos") {
+                        "请确保手机与 Mac 连接同一 Wi-Fi（或开启蓝牙使用跨网剪贴板）并登录同一小米账号"
+                    } else {
+                        "请确保手机/平板与本机处于同一 Wi-Fi 并已登录同一小米账号"
+                    };
+                    centered_caption(
+                        ui,
+                        empty_card.center() + Vec2::new(0., 13.),
+                        width - 36.,
+                        &subtitle.replace("（或", "\n（或"),
+                        12.,
+                        TEXT_SECONDARY,
                     );
                 } else {
                     let visible = devs.len().min(3);
@@ -1342,8 +1353,10 @@ impl MiApp {
                                 FontId::proportional(13.0),
                                 TEXT_PRIMARY,
                             );
-                            let meta = if is_conn {
-                                format!("● 已连接 · {}", ep.ip)
+                            let meta = if is_conn && ep.instance.starts_with("ble-live-") {
+                                "● 蓝牙已连接 · 跨网文字剪贴板".into()
+                            } else if is_conn {
+                                format!("● 局域网已连接 · {}", ep.ip)
                             } else {
                                 format!("已发现 · {}", ep.ip)
                             };
@@ -1422,7 +1435,11 @@ impl MiApp {
                 let quick_rows: [(&str, &str, &mut bool, &str); 2] = [
                     (
                         "跨设备剪贴板同步",
-                        "文字与图片双向实时同步到所有在线设备",
+                        if cfg!(target_os = "macos") {
+                            "局域网同步文字与图片，蓝牙跨网同步文字"
+                        } else {
+                            "文字与图片双向实时同步到所有在线设备"
+                        },
                         &mut self.config.clipboard_sync_enabled,
                         "hub_q_clip",
                     ),
@@ -2758,14 +2775,15 @@ impl MiApp {
                         "请稍后重试".to_string()
                     }
                 } else {
-                    ellipsize_path(&detail, 24)
+                    ellipsize_path(&detail, 64)
                 };
-                ui.painter().text(
-                    Pos2::new(center.x, center.y + 80.0),
-                    Align2::CENTER_CENTER,
-                    sub,
-                    FontId::proportional(11.5),
-                    TEXT_MUTED,
+                centered_caption(
+                    ui,
+                    Pos2::new(center.x, center.y + 96.),
+                    width - 32.,
+                    &sub,
+                    12.,
+                    TEXT_SECONDARY,
                 );
                 return;
             }
@@ -3055,7 +3073,11 @@ impl MiApp {
                     let resp = ui
                         .interact(cell, ui.id().with(("pocket_orb", i)), Sense::click())
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text(format!("发送至 {} ({})", ep.name, ep.ip));
+                        .on_hover_text(if ep.instance.starts_with("ble-live-") {
+                            crate::daemon::BLE_SEND_ERROR.to_owned()
+                        } else {
+                            format!("发送至 {} ({})", ep.name, ep.ip)
+                        });
                     let hi = resp.hovered() || (hovering_drop && pointer_on);
                     ui.painter().circle_filled(
                         oc,
@@ -3643,15 +3665,19 @@ impl MiApp {
                                     Sense::click(),
                                 )
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text(if drop_hovered {
-                                    format!("松开立即发送至 {}", ep.name)
-                                } else if can_send {
-                                    format!("点击发送至 {} ({})", ep.name, ep.ip)
-                                } else if self.send_awaiting_result {
-                                    "正在等待当前发送完成…".into()
-                                } else {
-                                    format!("拖入文件到此图标即可发送至 {}", ep.name)
-                                });
+                                .on_hover_text(
+                                    if is_conn && ep.instance.starts_with("ble-live-") {
+                                        crate::daemon::BLE_SEND_ERROR.to_owned()
+                                    } else if drop_hovered {
+                                        format!("松开立即发送至 {}", ep.name)
+                                    } else if can_send {
+                                        format!("点击发送至 {} ({})", ep.name, ep.ip)
+                                    } else if self.send_awaiting_result {
+                                        "正在等待当前发送完成…".into()
+                                    } else {
+                                        format!("拖入文件到此图标即可发送至 {}", ep.name)
+                                    },
+                                );
 
                             let active_highlight = drop_hovered || (resp.hovered() && can_send);
                             if drop_hovered {
@@ -5953,6 +5979,22 @@ fn draw_demo_qr(ui: &mut egui::Ui, size: f32) {
     }
 }
 
+pub(crate) fn centered_caption(
+    ui: &egui::Ui,
+    center: Pos2,
+    width: f32,
+    text: &str,
+    size: f32,
+    color: Color32,
+) {
+    let mut job =
+        egui::text::LayoutJob::simple(text.to_owned(), FontId::proportional(size), color, width);
+    job.halign = Align::Center;
+    let galley = ui.painter().layout_job(job);
+    ui.painter()
+        .galley(center - galley.rect.center().to_vec2(), galley, color);
+}
+
 pub(crate) fn install_light_theme_and_fonts(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::light();
     visuals.window_fill = WIN_BG;
@@ -6140,7 +6182,16 @@ fn handle_terminal_send_transfer(
         } else {
             tr.direction.clone()
         };
-        *send_result_overlay = Some((!tr.failed, detail, now + std::time::Duration::from_secs(2)));
+        let seconds = if detail == crate::daemon::BLE_SEND_ERROR {
+            5
+        } else {
+            2
+        };
+        *send_result_overlay = Some((
+            !tr.failed,
+            detail,
+            now + std::time::Duration::from_secs(seconds),
+        ));
         if !tr.failed {
             send_queue.clear();
         }
@@ -6153,6 +6204,82 @@ fn handle_terminal_send_transfer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn hub_keeps_ble_address_private_and_routes_mirror_to_that_peer() {
+        let ctx = egui::Context::default();
+        let mut app = MiApp::new(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            crate::daemon::test_config(),
+            Screen::Settings,
+            Some(4),
+            Vec::new(),
+            SendUiMode::InApp,
+        );
+        let (tx, mut requests) = tokio::sync::mpsc::channel(4);
+        app.daemon = Some(DaemonHandle {
+            tx,
+            rx: std::sync::mpsc::channel().1,
+            is_remote_ipc: true,
+            shutdown_flushed: None,
+        });
+        let mut found = app.devices[0].clone();
+        found.ip = "192.168.1.26".parse().unwrap();
+        app.devices.push(found);
+        let mut draw = |events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        Pos2::ZERO,
+                        Vec2::new(WIN_W, WIN_H_SETTINGS),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        app.render_hub(ui, ctx, WIN_W - 40.);
+                    });
+                },
+            )
+        };
+        let output = draw(vec![]);
+        let labels: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => {
+                    Some((t.galley.text(), t.pos + t.galley.rect.center().to_vec2()))
+                }
+                _ => None,
+            })
+            .collect();
+        for expected in [
+            "● 蓝牙已连接 · 跨网文字剪贴板",
+            "● 局域网已连接 · 192.168.1.24",
+            "已发现 · 192.168.1.26",
+        ] {
+            assert!(labels.iter().any(|(text, _)| *text == expected));
+        }
+        assert!(!labels.iter().any(|(text, _)| text.contains("192.168.1.25")));
+        let pos = labels.iter().rfind(|(text, _)| *text == "投屏").unwrap().1;
+        for pressed in [true, false] {
+            let _ = draw(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                },
+            ]);
+        }
+        assert!(
+            matches!(requests.try_recv(), Ok(DaemonCommand::StartMirror(peer))
+            if peer.to_string() == "192.168.1.25:51888")
+        );
+    }
 
     fn sample_send_transfer(failed: bool) -> TransferSnapshot {
         TransferSnapshot {

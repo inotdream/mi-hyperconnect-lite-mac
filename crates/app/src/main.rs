@@ -9,6 +9,8 @@ mod diagnostics;
 mod icon;
 mod ipc;
 #[cfg(target_os = "macos")]
+mod mcp;
+#[cfg(target_os = "macos")]
 mod mirror;
 mod popup_win32;
 mod shell_menu;
@@ -34,6 +36,10 @@ struct Cli {
     /// Run lightweight background host (daemon + tray + native popups, ~22 MB RAM).
     #[arg(long)]
     daemon: bool,
+
+    /// Serve MCP tools over stdio using the running macOS daemon.
+    #[arg(long)]
+    mcp: bool,
 
     /// Open Settings / Feature Hub GUI attached to the running background daemon.
     #[arg(long)]
@@ -80,6 +86,23 @@ struct Cli {
 fn main() -> Result<()> {
     win32_window::enable_dpi_awareness();
     let cli = Cli::parse();
+    if cli.mcp {
+        // The normal logging setup can fall back to stdout. MCP owns stdout
+        // exclusively and never starts a GUI, a daemon or a second session.
+        #[cfg(target_os = "macos")]
+        {
+            tracing_subscriber::fmt()
+                .with_writer(std::io::stderr)
+                .with_ansi(false)
+                .init();
+            return tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(mcp::run_stdio_server());
+        }
+        #[cfg(not(target_os = "macos"))]
+        anyhow::bail!("MCP 手机控制目前仅支持 macOS");
+    }
     #[cfg(target_os = "macos")]
     if let Some(peer) = cli.mirror {
         return if cli.mirror_pipe {

@@ -1,6 +1,8 @@
 //! The daemon keeps the existing authenticated Lyra session. A private inherited
 //! socket carries only this window's compressed video and input, never broadcast IPC.
 mod decoder;
+mod headless;
+pub use headless::Headless;
 mod window;
 
 use anyhow::{Context, Result, bail, ensure};

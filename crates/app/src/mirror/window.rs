@@ -13,10 +13,12 @@ const INK: Color32 = Color32::from_rgb(29, 29, 31);
 const STAGE: Color32 = Color32::from_rgb(19, 20, 23);
 
 pub fn open_window(peer: SocketAddrV4) -> Result<()> {
-    let title = format!("手机投屏 · {}", peer.ip());
+    // A BLE endpoint may contain a synthetic address. Only a live video
+    // stream establishes that this is a useful address for the window.
+    let title = "手机投屏";
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title(&title)
+            .with_title(title)
             .with_inner_size([378.0, 792.0])
             .with_min_inner_size([348.0, 264.0])
             .with_resizable(true),
@@ -24,11 +26,11 @@ pub fn open_window(peer: SocketAddrV4) -> Result<()> {
         ..Default::default()
     };
     eframe::run_native(
-        &title,
+        title,
         options,
-        Box::new(|cc| {
+        Box::new(move |cc| {
             crate::ui::install_light_theme_and_fonts(&cc.egui_ctx);
-            Ok(Box::new(Window::new(cc.egui_ctx.clone())?))
+            Ok(Box::new(Window::new(cc.egui_ctx.clone(), peer)?))
         }),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))
@@ -37,6 +39,7 @@ pub fn open_window(peer: SocketAddrV4) -> Result<()> {
 type Latest = Option<Result<std::sync::Arc<egui::ColorImage>, String>>;
 
 struct Window {
+    peer: SocketAddrV4,
     frames: tokio::sync::watch::Receiver<Latest>,
     controls: mpsc::UnboundedSender<Input>,
     stop: Option<oneshot::Sender<()>>,
@@ -47,7 +50,7 @@ struct Window {
 }
 
 impl Window {
-    fn new(ctx: egui::Context) -> Result<Self> {
+    fn new(ctx: egui::Context, peer: SocketAddrV4) -> Result<Self> {
         let (tx, frames) = tokio::sync::watch::channel(None);
         let (controls, commands) = mpsc::unbounded_channel();
         let (stop, stopped) = oneshot::channel();
@@ -69,6 +72,7 @@ impl Window {
                 }
             })?;
         Ok(Self {
+            peer,
             frames,
             controls,
             stop: Some(stop),
@@ -91,6 +95,10 @@ impl Window {
                 if let Some(tex) = &mut self.texture {
                     tex.set(image, TextureOptions::LINEAR);
                 } else {
+                    ctx.send_viewport_cmd(ViewportCommand::Title(format!(
+                        "手机投屏 · {}",
+                        self.peer.ip()
+                    )));
                     self.texture = Some(ctx.load_texture("mirror", image, TextureOptions::LINEAR));
                 }
                 let landscape = size[0] > size[1];
@@ -224,14 +232,14 @@ impl Window {
                         }
                     });
                 } else if let Some(message) = &self.error {
-                    let galley = ui.painter().layout(
-                        message.clone(),
-                        FontId::proportional(14.0),
-                        Color32::from_gray(225),
-                        area.width() - 48.0,
+                    crate::ui::centered_caption(
+                        ui,
+                        area.center(),
+                        (area.width() - 48.).min(480.),
+                        message,
+                        16.,
+                        Color32::WHITE,
                     );
-                    ui.painter()
-                        .galley(area.center() - galley.size() / 2., galley, Color32::WHITE);
                 } else {
                     egui::Spinner::new()
                         .size(26.0)
@@ -342,6 +350,7 @@ mod tests {
         let (tx, frames) = tokio::sync::watch::channel(None);
         let (controls, mut commands) = mpsc::unbounded_channel();
         let mut window = Window {
+            peer: "127.0.0.1:1".parse().unwrap(),
             frames,
             controls,
             stop: None,

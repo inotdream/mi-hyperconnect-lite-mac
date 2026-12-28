@@ -1,18 +1,18 @@
-//! One decoder per window. Keep only the latest decoded image, never skip
+//! One decoder per desktop. Keep only the latest decoded image, never skip
 //! arbitrary compressed packets (the next picture may depend on them).
 use super::{Input, inherited_stream, read_video};
 use anyhow::{Context, Result, bail, ensure};
 use egui::ColorImage;
-use mi_core::mirror::VideoCodec;
+use mi_core::mirror::{VideoChunk, VideoCodec};
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::{
-    io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, Command},
     sync::{mpsc, oneshot},
     time::timeout,
 };
 
-fn spawn(codec: VideoCodec) -> Result<Child> {
+fn spawn(codec: VideoCodec, headless: bool) -> Result<Child> {
     let binary = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"]
         .into_iter()
         .find(|path| Path::new(path).is_file())
@@ -45,6 +45,17 @@ fn spawn(codec: VideoCodec) -> Result<Child> {
             "-an",
             "-sn",
             "-dn",
+        ])
+        .args(if headless {
+            // Bound both the retained image and the base64 response. Never upscale.
+            &[
+                "-vf",
+                "scale='min(1080,iw)':'min(1080,ih)':force_original_aspect_ratio=decrease",
+            ][..]
+        } else {
+            &[]
+        })
+        .args([
             "-fps_mode",
             "passthrough",
             "-pix_fmt",
@@ -100,24 +111,38 @@ async fn image(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<ColorImage> {
     Ok(ColorImage::from_rgba_premultiplied([width, height], &rgba))
 }
 
-async fn decode(
-    input: &mut (impl AsyncRead + Unpin),
+pub(super) enum Source {
+    Window(tokio::net::unix::OwnedReadHalf),
+    Headless(mpsc::Receiver<VideoChunk>),
+}
+
+impl Source {
+    async fn next(&mut self) -> Result<VideoChunk> {
+        match self {
+            Self::Window(reader) => read_video(reader).await,
+            Self::Headless(receiver) => receiver.recv().await.context("手机已结束投屏"),
+        }
+    }
+}
+
+pub(super) async fn decode(
+    mut input: Source,
     mut stop: oneshot::Receiver<()>,
-    mut present: impl FnMut(ColorImage),
+    mut present: impl FnMut(Option<ColorImage>),
 ) -> Result<()> {
     let mut first = tokio::select! {
         _ = &mut stop => return Ok(()),
-        result = timeout(Duration::from_secs(50), read_video(input)) =>
+        result = timeout(Duration::from_secs(50), input.next()) =>
             result.context("等待手机视频流超时")??,
     };
     loop {
-        let mut ffmpeg = spawn(first.codec)?;
+        let mut ffmpeg = spawn(first.codec, matches!(input, Source::Headless(_)))?;
         let mut writer = ffmpeg.stdin.take().context("无法打开解码输入")?;
         let mut output = BufReader::new(ffmpeg.stdout.take().context("无法打开解码输出")?);
         let pump = async {
             writer.write_all(&first.data).await?;
             loop {
-                let chunk = read_video(input).await?;
+                let chunk = input.next().await?;
                 if (chunk.codec, chunk.size) != (first.codec, first.size) {
                     return Ok::<_, anyhow::Error>(Some(chunk));
                 }
@@ -125,13 +150,13 @@ async fn decode(
             }
         };
         let receive = async {
-            present(
+            present(Some(
                 timeout(Duration::from_secs(8), image(&mut output))
                     .await
                     .context("视频解码超时")??,
-            );
+            ));
             loop {
-                present(image(&mut output).await?);
+                present(Some(image(&mut output).await?));
             }
         };
         let result = tokio::select! {
@@ -143,7 +168,10 @@ async fn decode(
         let _ = ffmpeg.start_kill();
         ffmpeg.wait().await?;
         match result? {
-            Some(next) => first = next,
+            Some(next) => {
+                present(None);
+                first = next;
+            }
             None => return Ok(()),
         }
     }
@@ -152,9 +180,9 @@ async fn decode(
 pub(super) async fn run(
     mut controls: mpsc::UnboundedReceiver<Input>,
     stop: oneshot::Receiver<()>,
-    present: impl FnMut(ColorImage),
+    mut present: impl FnMut(ColorImage),
 ) -> Result<()> {
-    let (mut reader, mut writer) = inherited_stream()?.into_split();
+    let (reader, mut writer) = inherited_stream()?.into_split();
     let send = async {
         while let Some(event) = controls.recv().await {
             let bytes = serde_json::to_vec(&event)?;
@@ -165,7 +193,11 @@ pub(super) async fn run(
     };
     // Even if writing input fails, take the same explicit kill-and-wait path.
     let (cancel, cancelled) = oneshot::channel();
-    let decoder = decode(&mut reader, cancelled, present);
+    let decoder = decode(Source::Window(reader), cancelled, |frame| {
+        if let Some(image) = frame {
+            present(image);
+        }
+    });
     tokio::pin!(decoder);
     let result = tokio::select! {
         result = &mut decoder => return result,
@@ -181,7 +213,6 @@ pub(super) async fn run(
 mod tests {
     use super::*;
     use crate::mirror::write_video;
-    use mi_core::mirror::VideoChunk;
 
     #[tokio::test]
     async fn pam_frames_are_sized_by_decoder_not_control_canvas() {

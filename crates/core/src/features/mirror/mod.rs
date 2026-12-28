@@ -170,7 +170,15 @@ pub struct MirrorScreen {
 }
 
 impl MirrorScreen {
+    fn check_desktop_link(kind: Option<crate::LinkKind>) -> Result<()> {
+        if kind == Some(crate::LinkKind::Ble) {
+            bail!("当前仅通过蓝牙连接，投屏需要手机与 Mac 连接同一 Wi-Fi（或连手机热点）");
+        }
+        Ok(())
+    }
+
     pub async fn open_desktop(session: &Session) -> Result<Self> {
+        Self::check_desktop_link(session.link_kind())?;
         let slot = session.extension::<tokio::sync::Mutex<DesktopSlot>>();
         let lease = slot.try_lock_owned().context("该设备已在投屏")?;
         let channel = session.open_cast().await?;
@@ -338,6 +346,20 @@ mod tests {
         InputMsg, MouseInputMsg, ScreenAckMsg, ScreenCommandMsg, TYPE_INPUT, TYPE_MOUSE,
         TYPE_SCREEN_COMMAND, frame_msg,
     };
+
+    #[test]
+    fn open_desktop_rejects_ble_before_acquiring_cast() {
+        use crate::LinkKind;
+        assert_eq!(
+            MirrorScreen::check_desktop_link(Some(LinkKind::Ble))
+                .unwrap_err()
+                .to_string(),
+            "当前仅通过蓝牙连接，投屏需要手机与 Mac 连接同一 Wi-Fi（或连手机热点）"
+        );
+        for kind in [LinkKind::Lan, LinkKind::Direct] {
+            MirrorScreen::check_desktop_link(Some(kind)).unwrap();
+        }
+    }
 
     fn desktop() -> ScreenConfiguration {
         let mut cfg = ScreenConfiguration::pending(Ipv4Addr::LOCALHOST);

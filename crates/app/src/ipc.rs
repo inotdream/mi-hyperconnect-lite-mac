@@ -22,6 +22,12 @@ use tokio::{
 };
 
 const MAX_IPC_LINE_BYTES: usize = 512 * 1024;
+#[cfg(target_os = "macos")]
+pub(crate) const MAX_MCP_LINE_BYTES: usize = 4 * 1024 * 1024;
+#[cfg(target_os = "macos")]
+const DAEMON_OFFLINE: &str = "Mi HyperConnect 后台服务未运行，请先打开 Mi HyperConnect Lite.app";
+#[cfg(target_os = "macos")]
+const MCP_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_IPC_CONNECTIONS: usize = 16;
 const IPC_AUTH_TIMEOUT: Duration = Duration::from_secs(3);
 const IPC_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -72,7 +78,7 @@ fn read_line_sync_limited<R: BufRead>(
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
-async fn read_line_limited<R: AsyncBufRead + Unpin>(
+pub(crate) async fn read_line_limited<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     limit: usize,
 ) -> std::io::Result<Option<String>> {
@@ -130,6 +136,17 @@ pub struct IpcEndpoint {
 struct HelloInit {
     op: String,
     client_nonce: String,
+}
+
+impl HelloInit {
+    // Bind MCP to its own transcript, preserving the GUI handshake byte for byte.
+    fn proof_nonce(&self) -> String {
+        if self.op == "mcp" {
+            format!("mcp:{}", self.client_nonce)
+        } else {
+            self.client_nonce.clone()
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -320,7 +337,13 @@ async fn run_server_on_listener(
             .await
             {
                 Ok(Ok(Some(line))) => match serde_json::from_str::<HelloInit>(line.trim()) {
-                    Ok(h) if h.op == "hello_init" && is_valid_nonce(&h.client_nonce) => h,
+                    Ok(h)
+                        if (h.op == "hello_init"
+                            || (cfg!(target_os = "macos") && h.op == "mcp"))
+                            && is_valid_nonce(&h.client_nonce) =>
+                    {
+                        h
+                    }
                     _ => {
                         tracing::warn!("IPC rejected invalid hello_init frame");
                         return;
@@ -334,7 +357,7 @@ async fn run_server_on_listener(
             };
             let server_nonce = uuid::Uuid::new_v4().simple().to_string();
             let challenge = HelloChallenge {
-                server_proof: compute_server_proof(&token, &init.client_nonce, &server_nonce),
+                server_proof: compute_server_proof(&token, &init.proof_nonce(), &server_nonce),
                 server_nonce: server_nonce.clone(),
             };
             let Ok(challenge_json) = serde_json::to_vec(&challenge) else {
@@ -363,12 +386,28 @@ async fn run_server_on_listener(
                 _ => return,
             };
             let expected_client_proof =
-                compute_client_proof(&token, &init.client_nonce, &server_nonce);
+                compute_client_proof(&token, &init.proof_nonce(), &server_nonce);
             if !tokens_equal(&hello.client_proof, &expected_client_proof) {
                 tracing::warn!("IPC rejected unauthorized client");
                 return;
             }
             let ack_json = br#"{"ok":true}"#;
+            #[cfg(target_os = "macos")]
+            if init.op == "mcp" {
+                // One private request/reply, never a GUI subscriber or a snapshot.
+                if write_line_timeout(&mut write_half, ack_json).await {
+                    let result = serve_mcp(&mut reader, cmd_tx)
+                        .await
+                        .map_err(|e| e.to_string());
+                    if let Ok(mut bytes) = serde_json::to_vec(&result) {
+                        if bytes.len() >= MAX_MCP_LINE_BYTES {
+                            bytes = br#"{"Err":"MCP response exceeds 4 MiB"}"#.to_vec();
+                        }
+                        let _ = write_line_timeout(&mut write_half, &bytes).await;
+                    }
+                }
+                return;
+            }
             #[cfg(target_os = "macos")]
             if let Some(peer) = hello.mirror {
                 if cmd_tx.try_send(DaemonCommand::StartMirror(peer)).is_ok() {
@@ -518,13 +557,22 @@ fn perform_client_handshake(
 fn authenticate(
     stream: &mut TcpStream,
     token: &str,
+    auth: HelloAuth,
+) -> Result<BufReader<TcpStream>> {
+    authenticate_for(stream, token, "hello_init", auth)
+}
+
+fn authenticate_for(
+    stream: &mut TcpStream,
+    token: &str,
+    op: &str,
     mut auth: HelloAuth,
 ) -> Result<BufReader<TcpStream>> {
-    let client_nonce = uuid::Uuid::new_v4().simple().to_string();
     let init = HelloInit {
-        op: "hello_init".into(),
-        client_nonce: client_nonce.clone(),
+        op: op.into(),
+        client_nonce: uuid::Uuid::new_v4().simple().to_string(),
     };
+    let client_nonce = init.proof_nonce();
     writeln!(stream, "{}", serde_json::to_string(&init)?)?;
     stream.flush()?;
 
@@ -560,6 +608,61 @@ fn authenticate(
         "请退出旧版后台服务，再打开新版应用"
     );
     Ok(reader)
+}
+
+#[cfg(target_os = "macos")]
+async fn serve_mcp(
+    reader: &mut (impl AsyncBufRead + Unpin),
+    cmd_tx: tmpsc::Sender<DaemonCommand>,
+) -> Result<serde_json::Value> {
+    let line = tokio::time::timeout(
+        IPC_WRITE_TIMEOUT,
+        read_line_limited(reader, MAX_MCP_LINE_BYTES),
+    )
+    .await??
+    .context("MCP 请求已断开")?;
+    let req = serde_json::from_str(&line)?;
+    let (reply, response) = tokio::sync::oneshot::channel();
+    cmd_tx
+        .try_send(DaemonCommand::McpRequest { req, reply })
+        .map_err(|_| anyhow::anyhow!("后台服务繁忙，请稍后重试"))?;
+    // The one-shot client keeps both halves open until the reply. Drop the
+    // receiver promptly if it exits during a pending operation.
+    tokio::select! {
+        _ = reader.read_u8() => anyhow::bail!("MCP 客户端已断开或发送了多余数据"),
+        result = tokio::time::timeout(MCP_TIMEOUT, response) =>
+            result.context("等待手机响应超时")?.context("后台任务已中止")?,
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn request_mcp(req: crate::mcp::McpDaemonRequest) -> Result<serde_json::Value> {
+    let endpoint = load_endpoint().context(DAEMON_OFFLINE)?;
+    request_mcp_at(&endpoint, req)
+}
+
+#[cfg(target_os = "macos")]
+fn request_mcp_at(
+    ep: &IpcEndpoint,
+    req: crate::mcp::McpDaemonRequest,
+) -> Result<serde_json::Value> {
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, ep.port));
+    let mut stream = TcpStream::connect_timeout(&addr, IPC_AUTH_TIMEOUT).context(DAEMON_OFFLINE)?;
+    stream.set_nodelay(true)?;
+    stream.set_read_timeout(Some(IPC_AUTH_TIMEOUT))?;
+    stream.set_write_timeout(Some(IPC_WRITE_TIMEOUT))?;
+    let mut reader = authenticate_for(&mut stream, &ep.token, "mcp", HelloAuth::default())
+        .context("后台服务认证失败，请确认正在运行支持 MCP 的新版应用")?;
+    let mut bytes = serde_json::to_vec(&req)?;
+    anyhow::ensure!(bytes.len() < MAX_MCP_LINE_BYTES, "MCP 请求超过 4 MiB");
+    bytes.push(b'\n');
+    stream.write_all(&bytes)?;
+    reader
+        .get_ref()
+        .set_read_timeout(Some(MCP_TIMEOUT + IPC_WRITE_TIMEOUT))?;
+    let line =
+        read_line_sync_limited(&mut reader, MAX_MCP_LINE_BYTES)?.context("后台服务已断开")?;
+    serde_json::from_str::<Result<serde_json::Value, String>>(&line)?.map_err(anyhow::Error::msg)
 }
 
 /// Only the authenticated daemon owns the live device sessions.
@@ -1170,6 +1273,68 @@ mod tests {
 
         let mut bad_utf8 = BufReader::new(&[0xffu8, b'\n'][..]);
         assert!(read_line_sync_limited(&mut bad_utf8, 8).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn mcp_roundtrip_is_authenticated_private_and_allows_large_images() {
+        use crate::mcp::{McpDaemonRequest, Tool};
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let ep = IpcEndpoint {
+            port: listener.local_addr().unwrap().port(),
+            token: uuid::Uuid::new_v4().to_string(),
+        };
+        let (cmd, mut rx) = tmpsc::channel(2);
+        let (events, _) = broadcast::channel(2);
+        let (stop, shutdown) = watch::channel(false);
+        let server = tokio::spawn(run_server_on_listener(
+            listener,
+            ep.token.clone(),
+            cmd,
+            events.clone(),
+            Arc::default(),
+            shutdown,
+            || panic!(),
+            |_| panic!(),
+        ));
+        let request = || McpDaemonRequest {
+            peer: None,
+            tool: Tool::PhoneScreenshot { wait_ms: Some(25.) },
+        };
+        let wrong = IpcEndpoint {
+            token: uuid::Uuid::new_v4().to_string(),
+            ..ep.clone()
+        };
+        assert!(
+            tokio::task::spawn_blocking(move || request_mcp_at(&wrong, request()))
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert!(rx.try_recv().is_err());
+        let address = ep.clone();
+        let client = tokio::task::spawn_blocking(move || request_mcp_at(&address, request()));
+        let Some(DaemonCommand::McpRequest { req, reply }) =
+            tokio::time::timeout(IPC_AUTH_TIMEOUT, rx.recv())
+                .await
+                .unwrap()
+        else {
+            panic!()
+        };
+        assert!(matches!(
+            req.tool,
+            Tool::PhoneScreenshot { wait_ms: Some(25.) }
+        ));
+        assert_eq!(events.receiver_count(), 0);
+        let large = "A".repeat(MAX_IPC_LINE_BYTES + 4096);
+        reply.send(Ok(serde_json::json!({"data":large}))).unwrap();
+        assert_eq!(client.await.unwrap().unwrap()["data"], large);
+        stop.send(true).unwrap();
+        server.await.unwrap().unwrap();
+        assert_eq!(
+            request_mcp_at(&ep, request()).unwrap_err().to_string(),
+            DAEMON_OFFLINE
+        );
     }
 
     #[test]

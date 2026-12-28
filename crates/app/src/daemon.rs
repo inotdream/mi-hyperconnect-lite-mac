@@ -3,8 +3,8 @@
 //! MiShare bidirectional transfer (with directory expansion), and centralized
 //! cross-device clipboard sync with zero idle churn.
 use mi_core::{
-    Account, AccountRecord, AccountStore, AppConfig, ConnectOptions, DeviceProfile, QrLogin,
-    ServiceRegion, Session, UpdateSource,
+    Account, AccountRecord, AccountStore, AppConfig, ConnectOptions, DeviceProfile, LinkKind,
+    QrLogin, ServiceRegion, Session, UpdateSource,
     clipboard::{Clipboard, ClipboardContent, ClipboardFile},
     discovery::{self, DeviceEndpoint, MdnsEvent, MdnsWatcher},
     identity::qr::fetch_user_profile,
@@ -26,9 +26,40 @@ use std::{
 };
 use tokio::sync::mpsc as tmpsc;
 
-type PeerKey = (Ipv4Addr, u16);
+#[cfg(target_os = "macos")]
+mod mcp_bridge;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+type PeerKey = (Ipv4Addr, u16);
+const MAX_CONCURRENT_SENDS: usize = 8;
+pub(crate) const MAX_FILES: usize = 500;
+
+pub(crate) const BLE_SEND_ERROR: &str =
+    "当前仅通过蓝牙连接，发送文件需要手机与 Mac 连接同一 Wi-Fi（或连手机热点）";
+
+fn connection_status(ep: &DeviceEndpoint, kind: Option<LinkKind>) -> String {
+    match kind {
+        Some(LinkKind::Ble) => format!(
+            "蓝牙已连接：{}（跨网文字剪贴板就绪；投屏/发文件需同 Wi-Fi）",
+            ep.name
+        ),
+        _ => format!("已连接：{} ({})", ep.name, ep.ip),
+    }
+}
+
+fn reject_ble_send(
+    kind: Option<LinkKind>,
+    emit: &dyn Fn(DaemonEvent),
+    cfg: &Arc<Mutex<AppConfig>>,
+) -> bool {
+    if kind != Some(LinkKind::Ble) {
+        return false;
+    }
+    let show_popup = lock_unpoisoned(cfg).show_transfer_popup;
+    emit_send_terminal(emit, cfg, "发送", "发送失败", BLE_SEND_ERROR, show_popup);
+    true
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub enum DaemonCommand {
     StartQrLogin,
     CancelQrLogin,
@@ -37,9 +68,18 @@ pub enum DaemonCommand {
     ConnectDevice(DeviceEndpoint),
     #[cfg(target_os = "macos")]
     StartMirror(std::net::SocketAddrV4),
+    #[cfg(target_os = "macos")]
+    #[serde(skip)]
+    McpRequest {
+        req: crate::mcp::McpDaemonRequest,
+        reply: crate::mcp::Reply,
+    },
     SendFiles(DeviceEndpoint, Vec<PathBuf>),
     UpdateConfig(AppConfig),
-    UpdateWindowPos { is_send: bool, pos: [f32; 2] },
+    UpdateWindowPos {
+        is_send: bool,
+        pos: [f32; 2],
+    },
     StartService,
     Shutdown,
 }
@@ -138,6 +178,8 @@ impl Drop for SupervisedTask {
 }
 
 struct ConnectedPeer {
+    #[cfg(target_os = "macos")]
+    headless: crate::mirror::Headless,
     endpoint: DeviceEndpoint,
     session: Session,
     events: tokio::sync::broadcast::Receiver<SessionEvent>,
@@ -157,6 +199,8 @@ type PeerClipboardMap = Arc<Mutex<BTreeMap<PeerKey, (u64, String, Clipboard)>>>;
 
 #[derive(Clone)]
 struct SharedClipboardState {
+    #[cfg(target_os = "macos")]
+    outbound_gate: Arc<tokio::sync::Mutex<()>>,
     cache_dir: PathBuf,
     outbound_dir: PathBuf,
     peers: PeerClipboardMap,
@@ -452,6 +496,8 @@ impl SharedClipboardState {
         let cache_dir = cache_root.join(mi_core::clipboard::INBOUND_CACHE_SUBDIR);
         let outbound_dir = cache_root.join(mi_core::clipboard::OUTBOUND_IMAGE_CACHE_SUBDIR);
         Self {
+            #[cfg(target_os = "macos")]
+            outbound_gate: Arc::default(),
             cache_dir,
             outbound_dir,
             peers: Arc::new(Mutex::new(BTreeMap::new())),
@@ -875,7 +921,6 @@ where
 
                 const MAX_DEVICES: usize = 64;
                 const MAX_CONCURRENT_CONNECTS: usize = 4;
-                const MAX_CONCURRENT_SENDS: usize = 8;
                 const MANUAL_CONNECT_COOLDOWN: Duration = Duration::from_millis(500);
                 const DEVICE_TTL: Duration = Duration::from_secs(120);
 
@@ -1001,10 +1046,8 @@ where
                         } else if let Some(first) = pool.values().next()
                             && pool.len() == 1
                         {
-                            let ep = &first.endpoint;
-                            emit_fn(DaemonEvent::SessionState(format!(
-                                "已连接：{} ({})",
-                                ep.name, ep.ip
+                            emit_fn(DaemonEvent::SessionState(connection_status(
+                                &first.endpoint, first.session.link_kind(),
                             )));
                         } else {
                             let names: Vec<String> = pool
@@ -1144,13 +1187,17 @@ where
                                         confirm_offer.clone(),
                                         emit.clone(),
                                     );
-                                    emit(DaemonEvent::Log(format!(
-                                        "Lyra 会话建立成功：{} ({})",
-                                        ep.name, ep.ip
-                                    )));
+                                    if sess.link_kind() != Some(LinkKind::Ble) {
+                                        emit(DaemonEvent::Log(format!(
+                                            "Lyra 会话建立成功：{} ({})",
+                                            ep.name, ep.ip
+                                        )));
+                                    }
                                     sessions.insert(
                                         key,
                                         ConnectedPeer {
+                                            #[cfg(target_os = "macos")]
+                                            headless: crate::mirror::Headless::default(),
                                             endpoint: ep,
                                             session: sess,
                                             events,
@@ -1776,7 +1823,26 @@ where
                                         }
                                     });
                                 }
+                                #[cfg(target_os = "macos")]
+                                DaemonCommand::McpRequest { req, reply } => {
+                                    mcp_bridge::Bridge {
+                                        sessions: &mut sessions,
+                                        discovered: &devices_by_instance,
+                                        clipboard: &cb_state,
+                                        cfg: &cfg,
+                                        epoch: &account_epoch_shared,
+                                        active_sends: &mut active_send_aborts,
+                                    }.dispatch(req, reply);
+                                }
                                 DaemonCommand::SendFiles(ep, raw_paths) => {
+                                    let key = (ep.ip, ep.port);
+                                    let cached_live = sessions
+                                        .get(&key)
+                                        .filter(|p| !p.session.is_closed())
+                                        .map(|p| p.session.clone());
+                                    if reject_ble_send(cached_live.as_ref().and_then(Session::link_kind), &emit, &cfg) {
+                                        continue;
+                                    }
                                     let Some((_, acc)) = active_account.clone() else {
                                         emit(DaemonEvent::Log("发送失败：请先登录小米账号。".into()));
                                         emit_send_terminal(
@@ -1804,11 +1870,6 @@ where
                                     }
                                     let send_epoch = account_epoch;
                                     let epoch_check = account_epoch_shared.clone();
-                                    let key = (ep.ip, ep.port);
-                                    let cached_live = sessions
-                                        .get(&key)
-                                        .filter(|p| !p.session.is_closed())
-                                        .map(|p| p.session.clone());
                                     let device_name = lock_unpoisoned(&cfg).device_name.clone();
                                     let cfg_s = cfg.clone();
                                     let emit_s = emit.clone();
@@ -2217,7 +2278,6 @@ where
 
 /// Recursively expand directories into regular files (capped at 500 files for safety).
 pub fn expand_send_paths(inputs: Vec<PathBuf>) -> Vec<PathBuf> {
-    const MAX_FILES: usize = 500;
     let mut out = Vec::new();
     let mut stack = inputs;
     stack.reverse();
@@ -2786,6 +2846,9 @@ async fn central_clipboard_watcher_loop<F>(
     let mut poll = tokio::time::interval(Duration::from_millis(poll_ms));
     loop {
         poll.tick().await;
+        // Serialize the OS snapshot + dedup update against explicit MCP publishes.
+        #[cfg(target_os = "macos")]
+        let _gate = cb_state.outbound_gate.lock().await;
         let sync_enabled = lock_unpoisoned(&cfg).clipboard_sync_enabled;
         if !sync_enabled {
             was_sync_enabled = false;
@@ -3396,9 +3459,66 @@ mod win_clip {
     }
 }
 
+// AppConfig::default invokes scutil on macOS. Keep these tests independent
+// of the host's name, filesystem and child-process timing.
+#[cfg(test)]
+pub(crate) fn test_config() -> AppConfig {
+    AppConfig {
+        receive_dir: PathBuf::new(),
+        auto_start: false,
+        show_tray_icon: false,
+        tray_open_mode: Default::default(),
+        update_source: Default::default(),
+        high_speed_transfer: false,
+        clipboard_sync_enabled: true,
+        auto_accept_incoming: false,
+        show_transfer_popup: true,
+        show_clipboard_popup: false,
+        auto_open_folder_on_receive: false,
+        show_shell_menu: false,
+        setup_completed: true,
+        device_name: "Test".into(),
+        settings_window_pos: None,
+        send_window_pos: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ble_send_fails_with_terminal_hint_and_no_gateway_in_status() {
+        let ep = DeviceEndpoint {
+            instance: "ble-live-gateway".into(),
+            name: "手机".into(),
+            ip: Ipv4Addr::new(192, 168, 1, 1),
+            local_ip: Ipv4Addr::LOCALHOST,
+            port: 1,
+            device_type: 1,
+        };
+        assert_eq!(
+            connection_status(&ep, Some(LinkKind::Ble)),
+            "蓝牙已连接：手机（跨网文字剪贴板就绪；投屏/发文件需同 Wi-Fi）"
+        );
+        let cfg = Arc::new(Mutex::new(test_config()));
+        let (tx, rx) = mpsc::channel();
+        let emit = |ev| tx.send(ev).unwrap();
+        for kind in [LinkKind::Lan, LinkKind::Direct] {
+            assert!(connection_status(&ep, Some(kind)).contains("192.168.1.1"));
+            assert!(!reject_ble_send(Some(kind), &emit, &cfg));
+        }
+        assert!(rx.try_recv().is_err());
+        assert!(reject_ble_send(Some(LinkKind::Ble), &emit, &cfg));
+        let DaemonEvent::TransferUpdated(Some(snap)) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        assert!(snap.done && snap.failed && snap.direction.starts_with("发送"));
+        assert_eq!(
+            snap.status,
+            "当前仅通过蓝牙连接，发送文件需要手机与 Mac 连接同一 Wi-Fi（或连手机热点）"
+        );
+    }
 
     #[test]
     fn expand_send_paths_recursively_collects_regular_files() {
